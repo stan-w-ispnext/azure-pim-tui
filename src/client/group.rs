@@ -6,20 +6,20 @@ use reqwest::Client;
 use tracing::{debug, warn};
 
 use super::error::PimError;
-use super::graph_credential::GraphCredential;
 use super::models::*;
+use super::oauth::OAuthCredential;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const MAX_PAGES: usize = 100;
 
 pub struct GroupPimClient {
     client: Client,
-    credential: Arc<GraphCredential>,
+    credential: Arc<OAuthCredential>,
     pub principal_id: String,
 }
 
 impl GroupPimClient {
-    pub fn new(credential: Arc<GraphCredential>, principal_id: String) -> Self {
+    pub fn new(credential: Arc<OAuthCredential>, principal_id: String) -> Self {
         Self {
             client: Client::new(),
             credential,
