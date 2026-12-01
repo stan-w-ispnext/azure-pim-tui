@@ -1,5 +1,5 @@
 use ratatui::{
-    layout::Rect,
+    layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
@@ -10,8 +10,10 @@ use crate::app::{ActivationForm, ActiveModal, App, ModalField};
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     match &app.modal {
-        ActiveModal::Activate { role_index, form } => {
-            let role = &app.active_roles()[*role_index];
+        ActiveModal::Activate { role, form } => {
+            let Some(role) = app.find_role(app.active_pane, role) else {
+                return;
+            };
             render_activate_modal(
                 f,
                 area,
@@ -22,11 +24,13 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 1,
             );
         }
-        ActiveModal::BulkActivate { indices, form } => {
-            render_activate_modal(f, area, "Multiple Roles", "", form, true, indices.len());
+        ActiveModal::BulkActivate { roles, form } => {
+            render_activate_modal(f, area, "Multiple Roles", "", form, true, roles.len());
         }
-        ActiveModal::DeactivateConfirm { role_index } => {
-            let role = &app.active_roles()[*role_index];
+        ActiveModal::DeactivateConfirm { role } => {
+            let Some(role) = app.find_role(app.active_pane, role) else {
+                return;
+            };
             render_deactivate_modal(f, area, &role.role_name, &role.scope_display_name);
         }
         ActiveModal::Help => {
@@ -34,6 +38,47 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         }
         ActiveModal::None => {}
     }
+}
+
+fn activate_modal_area(area: Rect, form: &ActivationForm) -> Rect {
+    let height = if form.show_ticket { 50 } else { 40 };
+    centered_rect(50, height, area)
+}
+
+/// Line inside the border that each field is drawn on; mirrors the layout
+/// built in `render_activate_modal`.
+fn field_lines(form: &ActivationForm, is_bulk: bool) -> Vec<(u16, ModalField)> {
+    // Role + scope (or the bulk summary), then a blank line.
+    let mut line: u16 = if is_bulk { 2 } else { 3 };
+    let mut out = Vec::new();
+    for &field in form.fields() {
+        out.push((line, field));
+        line += 1;
+        let has_issue_line = form.current_issue().is_some() || !form.jira_issues.is_empty();
+        if field == ModalField::TicketNumber && has_issue_line {
+            line += 1;
+        }
+    }
+    out
+}
+
+/// The form field under a mouse click, if any.
+pub fn activate_field_at(
+    area: Rect,
+    form: &ActivationForm,
+    is_bulk: bool,
+    pos: Position,
+) -> Option<ModalField> {
+    let modal = activate_modal_area(area, form);
+    let inside_x = pos.x > modal.x && pos.x < modal.right().saturating_sub(1);
+    let inside_y = pos.y > modal.y && pos.y < modal.bottom().saturating_sub(1);
+    if !inside_x || !inside_y {
+        return None;
+    }
+    let line = pos.y - modal.y - 1;
+    field_lines(form, is_bulk)
+        .into_iter()
+        .find_map(|(l, field)| (l == line).then_some(field))
 }
 
 fn render_activate_modal(
@@ -45,8 +90,7 @@ fn render_activate_modal(
     is_bulk: bool,
     count: usize,
 ) {
-    let height = if form.show_ticket { 50 } else { 40 };
-    let modal_area = centered_rect(50, height, area);
+    let modal_area = activate_modal_area(area, form);
     f.render_widget(Clear, modal_area);
 
     let title = if is_bulk {
@@ -174,4 +218,43 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     let w = area.width * percent_x / 100;
     let h = area.height * percent_y / 100;
     Rect::new(area.x + x, area.y + y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// Clicking each field's row in the drawn modal focuses that field.
+    #[test]
+    fn clicks_land_on_the_drawn_field() {
+        let config = Config {
+            ticket_fields_enabled: true,
+            ..Config::default()
+        };
+        let form = ActivationForm::new(&config);
+        let area = Rect::new(0, 0, 100, 40);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal
+            .draw(|f| render_activate_modal(f, area, "Reader", "/s/a", &form, false, 1))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let modal = activate_modal_area(area, &form);
+
+        for &field in form.fields() {
+            let label = format!("{}: ", field.label());
+            let row = (modal.y..modal.bottom())
+                .find(|&y| {
+                    let text: String = (modal.x..modal.right())
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect();
+                    text.contains(&label)
+                })
+                .unwrap_or_else(|| panic!("{label} not drawn"));
+            let pos = Position::new(modal.x + 3, row);
+            assert_eq!(activate_field_at(area, &form, false, pos), Some(field));
+        }
+    }
 }

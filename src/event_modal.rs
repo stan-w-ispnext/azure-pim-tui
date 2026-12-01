@@ -1,8 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent};
 
-use crate::app::{ActivationForm, ActiveModal, App, ModalField};
+use crate::app::{ActivationForm, ActiveModal, App, ModalField, Pane};
 use crate::client::jira_cache::JiraCache;
-use crate::client::models::ActivationRequest;
+use crate::client::models::{ActivationRequest, PimRole};
 
 pub fn handle_modal_key(app: &mut App, key: KeyEvent) -> Option<ModalAction> {
     match &mut app.modal {
@@ -26,13 +26,24 @@ pub fn handle_modal_key(app: &mut App, key: KeyEvent) -> Option<ModalAction> {
                 }
                 KeyCode::Enter => {
                     let request = form.to_request(app.config.default_duration_hours);
-                    let indices = match &app.modal {
-                        ActiveModal::Activate { role_index, .. } => vec![*role_index],
-                        ActiveModal::BulkActivate { indices, .. } => indices.clone(),
+                    let keys = match &app.modal {
+                        ActiveModal::Activate { role, .. } => vec![role.clone()],
+                        ActiveModal::BulkActivate { roles, .. } => roles.clone(),
                         _ => return None,
                     };
+                    let pane = app.active_pane;
+                    let roles: Vec<PimRole> = keys
+                        .iter()
+                        .filter_map(|k| app.find_role(pane, k))
+                        .filter(|r| r.status.can_activate())
+                        .cloned()
+                        .collect();
                     app.modal = ActiveModal::None;
-                    Some(ModalAction::Activate { indices, request })
+                    (!roles.is_empty()).then_some(ModalAction::Activate {
+                        pane,
+                        roles,
+                        request,
+                    })
                 }
                 KeyCode::Char(c) => {
                     if form.focused != ModalField::Duration || c.is_ascii_digit() {
@@ -49,11 +60,13 @@ pub fn handle_modal_key(app: &mut App, key: KeyEvent) -> Option<ModalAction> {
                 _ => None,
             }
         }
-        ActiveModal::DeactivateConfirm { role_index } => match key.code {
+        ActiveModal::DeactivateConfirm { role } => match key.code {
             KeyCode::Enter => {
-                let idx = *role_index;
+                let key = role.clone();
+                let pane = app.active_pane;
+                let role = app.find_role(pane, &key).cloned();
                 app.modal = ActiveModal::None;
-                Some(ModalAction::Deactivate { index: idx })
+                role.map(|role| ModalAction::Deactivate { pane, role })
             }
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
                 app.modal = ActiveModal::None;
@@ -88,10 +101,12 @@ fn after_edit(form: &mut ActivationForm, cache: &JiraCache) {
 
 pub enum ModalAction {
     Activate {
-        indices: Vec<usize>,
+        pane: Pane,
+        roles: Vec<PimRole>,
         request: ActivationRequest,
     },
     Deactivate {
-        index: usize,
+        pane: Pane,
+        role: PimRole,
     },
 }

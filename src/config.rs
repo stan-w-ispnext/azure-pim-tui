@@ -12,6 +12,8 @@ pub struct Config {
     pub default_duration_hours: u32,
     #[serde(default = "default_auto_refresh_secs")]
     pub auto_refresh_secs: u64,
+    #[serde(default = "default_mouse")]
+    pub mouse: bool,
     /// Show ticket number/system fields in the activation modal, for tenants
     /// whose PIM policy requires ticket information on activation.
     #[serde(default)]
@@ -50,6 +52,10 @@ fn default_auto_refresh_secs() -> u64 {
     60
 }
 
+fn default_mouse() -> bool {
+    true
+}
+
 fn default_jira_jql() -> String {
     "assignee = currentUser() AND status = 'In Progress' ORDER BY updated DESC".to_string()
 }
@@ -61,6 +67,7 @@ impl Default for Config {
             default_justification: default_justification(),
             default_duration_hours: default_duration_hours(),
             auto_refresh_secs: default_auto_refresh_secs(),
+            mouse: default_mouse(),
             ticket_fields_enabled: false,
             default_ticket_system: String::new(),
             jira_url: String::new(),

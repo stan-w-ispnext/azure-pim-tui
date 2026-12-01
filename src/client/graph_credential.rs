@@ -61,7 +61,7 @@ struct TokenErrorResponse {
 struct CachedToken {
     access_token: String,
     refresh_token: Option<String>,
-    expires_at: u64, // unix timestamp
+    expires_at: u64,
 }
 
 pub struct GraphCredential {
@@ -164,27 +164,13 @@ impl GraphCredential {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(content) = serde_json::to_string_pretty(token) {
-            // The file holds access and refresh tokens, so keep it private.
-            #[cfg(unix)]
-            {
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&path)
-                {
-                    let _ = f.write_all(content.as_bytes());
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = std::fs::write(&path, content);
-            }
-            debug!("Saved Graph token cache to {}", path.display());
+        let Ok(content) = serde_json::to_string_pretty(token) else {
+            return;
+        };
+        // The file holds access and refresh tokens, so keep it private.
+        match write_private(&path, content.as_bytes()) {
+            Ok(()) => debug!("Saved Graph token cache to {}", path.display()),
+            Err(e) => warn!("Failed to save Graph token cache: {e}"),
         }
     }
 
@@ -204,11 +190,9 @@ impl GraphCredential {
     pub async fn get_token(&self) -> Result<String> {
         let mut cached = self.cached.lock().await;
 
-        // Check if we have a valid cached token
         if let Some(ref token) = *cached {
             let now = now_secs();
 
-            // Token still valid (with 5 min buffer)
             if now + 300 < token.expires_at {
                 debug!(
                     "Using cached Graph token (expires in {}s)",
@@ -217,7 +201,6 @@ impl GraphCredential {
                 return Ok(token.access_token.clone());
             }
 
-            // Try refresh
             if let Some(ref refresh_token) = token.refresh_token {
                 debug!("Attempting token refresh");
                 match self.refresh_token(refresh_token).await {
@@ -436,7 +419,6 @@ impl GraphCredential {
             .await
             .context("Failed to parse device code response")?;
 
-        // Notify the TUI to display the code
         self.send_status(dc_resp.message.clone());
         info!("{}", dc_resp.message);
 
@@ -477,7 +459,6 @@ impl GraphCredential {
                 });
             }
 
-            // Check if still waiting for user
             if let Ok(err_resp) = serde_json::from_str::<TokenErrorResponse>(&body) {
                 match err_resp.error.as_str() {
                     "authorization_pending" => {
@@ -506,5 +487,47 @@ impl GraphCredential {
 
             return Err(PimError::Auth(format!("Unexpected response: {body}")).into());
         }
+    }
+}
+
+#[cfg(unix)]
+fn write_private(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(content)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, content)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn token_file_is_owner_only_even_if_it_existed() {
+        let dir = std::env::temp_dir().join(format!("pim-tui-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("graph_token.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private(&path, b"new").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

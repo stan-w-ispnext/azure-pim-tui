@@ -7,6 +7,7 @@ use tracing::{debug, warn};
 
 use super::error::PimError;
 use super::graph_credential::GraphCredential;
+use super::http::send_with_retry;
 use super::models::*;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
@@ -19,9 +20,9 @@ pub struct GroupPimClient {
 }
 
 impl GroupPimClient {
-    pub fn new(credential: Arc<GraphCredential>, principal_id: String) -> Self {
+    pub fn new(client: Client, credential: Arc<GraphCredential>, principal_id: String) -> Self {
         Self {
-            client: Client::new(),
+            client,
             credential,
             principal_id,
         }
@@ -34,12 +35,9 @@ impl GroupPimClient {
     pub async fn fetch_group_roles(&self) -> Result<RoleFetch> {
         let (eligible, active) = tokio::join!(self.list_eligible(), self.list_active());
 
-        // An eligibility failure means the whole list is unknown — propagate so the caller
-        // keeps what it already has rather than rendering an empty pane.
         let eligible = eligible?;
         debug!("Found {} eligible group roles", eligible.len());
 
-        // Group roles share one scope prefix, so an empty string marks "all of them".
         let mut stale_status_scopes = Vec::new();
         let active = match active {
             Ok(a) => a,
@@ -54,7 +52,6 @@ impl GroupPimClient {
             return Ok(RoleFetch::complete(vec![]));
         }
 
-        // Collect unique group IDs to resolve display names
         let group_ids: Vec<String> = eligible
             .iter()
             .map(|e| e.group_id.clone())
@@ -95,7 +92,6 @@ impl GroupPimClient {
             })
             .collect();
 
-        // Mark active
         for assignment in &active {
             for role in &mut roles {
                 if role.group_id.as_deref() == Some(&assignment.group_id)
@@ -120,34 +116,29 @@ impl GroupPimClient {
         })
     }
 
-    /// GETs a paged Graph list endpoint, following `@odata.nextLink` until exhausted.
-    ///
-    /// 400/403/404 mean the tenant does not offer PIM for Groups (or the user cannot read
-    /// it) and yield an empty list. Anything else — throttling especially — is an error,
-    /// so a transient failure does not read as "the user has no group roles".
     async fn list_paged<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<Vec<T>> {
         let token = self.get_token().await?;
         let filter = format!("principalId eq '{}'", self.principal_id);
         let mut out = Vec::new();
         let mut next: Option<String> = None;
 
-        // Bounded so a server echoing the same nextLink cannot hang the refresh.
-        for _ in 0..MAX_PAGES {
+        for page in 0..MAX_PAGES {
             let req = match &next {
                 Some(link) => self.client.get(link),
                 None => self.client.get(url).query(&[("$filter", &filter)]),
             };
 
-            let resp = req.bearer_auth(&token).send().await?;
+            let resp = send_with_retry(req.bearer_auth(&token)).await?;
 
             if !resp.status().is_success() {
                 let status = resp.status().as_u16();
-                let message = resp.text().await.unwrap_or_default();
-                warn!("Graph {url} returned {status}: {message}");
-                if status == 400 || status == 403 || status == 404 {
+                let body = resp.text().await.unwrap_or_default();
+                let err = PimError::api(status, &body);
+                warn!("Graph {url} failed: {err}");
+                if page == 0 && (status == 400 || status == 403 || status == 404) {
                     return Ok(out);
                 }
-                return Err(PimError::Api { status, message }.into());
+                return Err(err.into());
             }
 
             let text = resp.text().await?;
@@ -160,7 +151,7 @@ impl GroupPimClient {
             }
         }
 
-        Ok(out)
+        Err(PimError::Other(format!("Result exceeded {MAX_PAGES} pages for {url}")).into())
     }
 
     async fn list_eligible(&self) -> Result<Vec<GroupEligibilityScheduleInstance>> {
@@ -181,23 +172,24 @@ impl GroupPimClient {
         let token = self.get_token().await?;
         let mut names = HashMap::new();
 
-        // Batch with $filter using 'in' operator (up to 15 per request)
         for chunk in group_ids.chunks(15) {
             let ids: Vec<String> = chunk.iter().map(|id| format!("'{id}'")).collect();
             let filter = format!("id in ({})", ids.join(","));
 
-            let resp = self
-                .client
-                .get(format!("{GRAPH_BASE}/groups"))
-                .query(&[
-                    ("$filter", &filter),
-                    ("$select", &"id,displayName".to_string()),
-                ])
-                .bearer_auth(&token)
-                .send()
-                .await?;
+            let resp = send_with_retry(
+                self.client
+                    .get(format!("{GRAPH_BASE}/groups"))
+                    .query(&[
+                        ("$filter", &filter),
+                        ("$select", &"id,displayName".to_string()),
+                    ])
+                    .bearer_auth(&token),
+            )
+            .await?;
 
-            if resp.status().is_success() {
+            if !resp.status().is_success() {
+                warn!("Group name lookup returned {}", resp.status());
+            } else {
                 let body: GraphListResponse<GraphGroup> = resp.json().await?;
                 for g in body.value {
                     if let Some(name) = g.display_name {
@@ -236,13 +228,7 @@ impl GroupPimClient {
             ticket_info: request.ticket_info.clone(),
         };
 
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&body)
-            .send()
-            .await?;
+        let resp = send_with_retry(self.client.post(&url).bearer_auth(&token).json(&body)).await?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -254,11 +240,7 @@ impl GroupPimClient {
                 return Err(PimError::RoleAssignmentExists.into());
             }
 
-            return Err(PimError::Api {
-                status,
-                message: body_text,
-            }
-            .into());
+            return Err(PimError::api(status, &body_text).into());
         }
 
         Ok(())
@@ -285,23 +267,20 @@ impl GroupPimClient {
             ticket_info: None,
         };
 
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&body)
-            .send()
-            .await?;
+        let resp = send_with_retry(self.client.post(&url).bearer_auth(&token).json(&body)).await?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body_text = resp.text().await.unwrap_or_default();
 
-            return Err(PimError::Api {
-                status,
-                message: body_text,
+            if body_text.contains("ActiveDurationTooShort") {
+                return Err(PimError::Other(
+                    "Role was activated too recently to deactivate".to_string(),
+                )
+                .into());
             }
-            .into());
+
+            return Err(PimError::api(status, &body_text).into());
         }
 
         Ok(())

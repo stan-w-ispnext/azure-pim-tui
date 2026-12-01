@@ -1,5 +1,5 @@
 use ratatui::{
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
@@ -8,43 +8,80 @@ use ratatui::{
 
 use crate::app::{ActiveModal, App, Pane};
 
-pub fn render(f: &mut Frame, app: &App) {
-    let size = f.area();
+pub struct Areas {
+    pub title: Rect,
+    pub tabs: Rect,
+    pub title_status: Rect,
+    pub role_list: Rect,
+    pub detail: Rect,
+    pub status_bar: Rect,
+}
 
+pub fn areas(size: Rect) -> Areas {
     let chunks = Layout::vertical([
-        Constraint::Length(3), // Title bar
-        Constraint::Min(8),    // Content area
-        Constraint::Length(1), // Status bar
+        Constraint::Length(3),
+        Constraint::Min(8),
+        Constraint::Length(1),
     ])
     .split(size);
 
-    // Title bar
-    render_title_bar(f, chunks[0], app);
-
-    // Content area: role list (left) | detail panel (right)
-    let content = Layout::horizontal([Constraint::Percentage(70), Constraint::Percentage(30)])
-        .split(chunks[1]);
-
-    crate::ui::role_list::render(f, content[0], app);
-    crate::ui::detail::render(f, content[1], app);
-
-    // Status bar
-    crate::ui::status_bar::render(f, chunks[2], app);
-
-    // Modal overlay
-    if app.modal != ActiveModal::None {
-        crate::ui::modals::render(f, size, app);
-    }
-}
-
-fn render_title_bar(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
     let title_chunks = Layout::horizontal([
         Constraint::Percentage(40),
         Constraint::Percentage(30),
         Constraint::Percentage(30),
     ])
-    .split(area);
+    .split(chunks[0]);
 
+    let content = Layout::horizontal([Constraint::Percentage(70), Constraint::Percentage(30)])
+        .split(chunks[1]);
+
+    Areas {
+        title: title_chunks[0],
+        tabs: title_chunks[1],
+        title_status: title_chunks[2],
+        role_list: content[0],
+        detail: content[1],
+        status_bar: chunks[2],
+    }
+}
+
+const TAB_LEAD: &str = " ";
+const TAB_GAP: &str = "  ";
+
+pub fn pane_tab_at(tabs: Rect, pos: Position) -> Option<Pane> {
+    if pos.y != tabs.y + 1 || pos.x <= tabs.x || pos.x >= tabs.right().saturating_sub(1) {
+        return None;
+    }
+    let col = (pos.x - tabs.x - 1) as usize;
+    // Tabs are drawn Groups first, then Resources.
+    let grp_start = TAB_LEAD.len();
+    let grp_end = grp_start + Pane::Groups.label().len();
+    let res_start = grp_end + TAB_GAP.len();
+    let res_end = res_start + Pane::Resources.label().len();
+    if (grp_start..grp_end).contains(&col) {
+        Some(Pane::Groups)
+    } else if (res_start..res_end).contains(&col) {
+        Some(Pane::Resources)
+    } else {
+        None
+    }
+}
+
+pub fn render(f: &mut Frame, app: &App) {
+    let size = f.area();
+    let areas = areas(size);
+
+    render_title_bar(f, &areas, app);
+    crate::ui::role_list::render(f, areas.role_list, app);
+    crate::ui::detail::render(f, areas.detail, app);
+    crate::ui::status_bar::render(f, areas.status_bar, app);
+
+    if app.modal != ActiveModal::None {
+        crate::ui::modals::render(f, size, app);
+    }
+}
+
+fn render_title_bar(f: &mut Frame, areas: &Areas, app: &App) {
     let title = Paragraph::new(Line::from(vec![
         Span::styled(
             " Azure PIM TUI",
@@ -65,7 +102,6 @@ fn render_title_bar(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
             .border_style(Style::default().fg(Color::Cyan)),
     );
 
-    // Pane tabs
     let resources_style = if app.active_pane == Pane::Resources {
         Style::default()
             .fg(Color::Cyan)
@@ -82,10 +118,10 @@ fn render_title_bar(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
     };
 
     let tabs = Paragraph::new(Line::from(vec![
-        Span::raw(" "),
-        Span::styled("Groups", groups_style),
-        Span::raw("  "),
-        Span::styled("Resources", resources_style),
+        Span::raw(TAB_LEAD),
+        Span::styled(Pane::Groups.label(), groups_style),
+        Span::raw(TAB_GAP),
+        Span::styled(Pane::Resources.label(), resources_style),
         Span::styled("  (Tab)", Style::default().fg(Color::DarkGray)),
     ]))
     .block(
@@ -110,7 +146,7 @@ fn render_title_bar(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
             .border_style(Style::default().fg(Color::Cyan)),
     );
 
-    f.render_widget(title, title_chunks[0]);
-    f.render_widget(tabs, title_chunks[1]);
-    f.render_widget(status, title_chunks[2]);
+    f.render_widget(title, areas.title);
+    f.render_widget(tabs, areas.tabs);
+    f.render_widget(status, areas.title_status);
 }

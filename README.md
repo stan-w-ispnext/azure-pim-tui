@@ -68,15 +68,37 @@ azure-pim-tui
 
 In the activation modal: `Tab` switches fields, `Enter` confirms, `Esc` cancels.
 
+### Mouse
+
+| Action | Effect |
+|--------|--------|
+| Click row | Select role |
+| Double-click row | Activate role |
+| Click `●` column | Toggle selection for bulk ops |
+| Click `Resources` / `Groups` tab | Switch pane |
+| Scroll wheel | Move selection in role list / scroll detail panel |
+| Click field in activation modal | Focus field |
+
+Mouse capture disables the terminal's native text selection. Hold `Shift` (or `Option` in iTerm2/Terminal.app) while dragging to select text, or set `mouse = false` in the config.
+
 ## Configuration
 
-A config file is created on first run at `~/.config/azure-pim-tui/config.toml`:
+A config file is created on first run at `azure-pim-tui/config.toml` in your OS config directory:
+
+| OS | Path |
+|----|------|
+| Linux | `~/.config/azure-pim-tui/config.toml` |
+| macOS | `~/Library/Application Support/azure-pim-tui/config.toml` |
+| Windows | `%APPDATA%\azure-pim-tui\config.toml` |
+
+If `~/.config/azure-pim-tui/` already exists it is used instead, on every OS.
 
 ```toml
 default_client_id = "14d82eec-204b-4c2f-b7e8-296a70dab67e"  # app used for Graph sign-in
 default_justification = "Local development"
 default_duration_hours = 8
 auto_refresh_secs = 60
+mouse = true                    # set false to keep the terminal's native text selection
 ticket_fields_enabled = false   # show ticket number/system in the activation modal
 default_ticket_system = ""
 jira_url = ""                   # e.g. https://your-org.atlassian.net — prefills ticket number

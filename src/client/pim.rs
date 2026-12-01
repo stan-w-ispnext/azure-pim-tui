@@ -1,65 +1,24 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use azure_core::credentials::TokenCredential;
 use futures::stream::{self, StreamExt};
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use reqwest::Client;
 use tracing::warn;
 use uuid::Uuid;
 
 use super::auth::SubscriptionInfo;
 use super::error::PimError;
+use super::http::send_with_retry;
 use super::models::*;
 
 const API_VERSION: &str = "2020-10-01";
 const BASE_URL: &str = "https://management.azure.com";
 const MANAGEMENT_SCOPE: &str = "https://management.azure.com/.default";
 const MAX_PAGES: usize = 100;
-/// Subscriptions queried at once. Each runs two list queries, so ARM sees at most twice
-/// this many requests in flight. Unbounded fan-out across many subscriptions trips 429.
 const MAX_CONCURRENT_SCOPES: usize = 4;
-/// Role definition lookups in flight at once.
 const MAX_CONCURRENT_LOOKUPS: usize = 8;
-const MAX_RETRIES: u32 = 4;
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
-
-/// Sends a request, retrying on 429 Too Many Requests.
-///
-/// Waits for the server's `Retry-After` (in seconds) when present, otherwise backs off
-/// 1s, 2s, 4s, 8s. After `MAX_RETRIES` the 429 response is returned for the caller to
-/// report. A 429 means ARM did not process the request, so retrying a PUT is safe.
-async fn send_with_retry(req: RequestBuilder) -> reqwest::Result<Response> {
-    let mut attempt = 0;
-    loop {
-        // Bodies built with `.json()` are always cloneable; a streaming body is not, and
-        // gets a single attempt.
-        let Some(this_try) = req.try_clone() else {
-            return req.send().await;
-        };
-        let resp = this_try.send().await?;
-        if resp.status() != StatusCode::TOO_MANY_REQUESTS || attempt >= MAX_RETRIES {
-            return Ok(resp);
-        }
-
-        let delay = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(Duration::from_secs)
-            .unwrap_or_else(|| Duration::from_secs(1 << attempt))
-            .min(MAX_RETRY_DELAY);
-        warn!(
-            "Throttled by {} (attempt {}), retrying in {delay:?}",
-            resp.url().path(),
-            attempt + 1
-        );
-        tokio::time::sleep(delay).await;
-        attempt += 1;
-    }
-}
 
 pub struct PimClient {
     client: Client,
@@ -70,12 +29,13 @@ pub struct PimClient {
 
 impl PimClient {
     pub fn new(
+        client: Client,
         credential: Arc<dyn TokenCredential>,
         principal_id: String,
         subscriptions: Vec<SubscriptionInfo>,
     ) -> Self {
         Self {
-            client: Client::new(),
+            client,
             credential,
             principal_id,
             subscriptions,
@@ -91,12 +51,6 @@ impl PimClient {
         Ok(token_response.token.secret().to_string())
     }
 
-    /// GETs a paged ARM list endpoint, following `nextLink` until exhausted.
-    ///
-    /// 403/404 mean the signed-in user cannot read PIM at this scope, which is a normal
-    /// outcome and yields an empty list. Every other non-2xx (notably 429 throttling and
-    /// 5xx) is an error: reporting it as "no roles here" is what makes roles vanish on a
-    /// refresh.
     async fn list_paged<T: serde::de::DeserializeOwned>(
         &self,
         url: &str,
@@ -106,8 +60,7 @@ impl PimClient {
         let mut out = Vec::new();
         let mut next: Option<String> = None;
 
-        // Bounded so a server echoing the same nextLink cannot hang the refresh.
-        for _ in 0..MAX_PAGES {
+        for page in 0..MAX_PAGES {
             let req = match &next {
                 Some(link) => self.client.get(link),
                 None => self
@@ -120,11 +73,11 @@ impl PimClient {
 
             if !resp.status().is_success() {
                 let status = resp.status().as_u16();
-                if status == 403 || status == 404 {
+                if page == 0 && (status == 403 || status == 404) {
                     return Ok(out);
                 }
-                let message = resp.text().await.unwrap_or_default();
-                return Err(PimError::Api { status, message }.into());
+                let body = resp.text().await.unwrap_or_default();
+                return Err(PimError::api(status, &body).into());
             }
 
             let text = resp.text().await?;
@@ -137,10 +90,9 @@ impl PimClient {
             }
         }
 
-        Ok(out)
+        Err(PimError::Other(format!("Result exceeded {MAX_PAGES} pages for {url}")).into())
     }
 
-    /// List eligible role schedules at a specific scope, filtered to this principal.
     async fn list_eligible_at_scope(
         &self,
         scope: &str,
@@ -151,7 +103,6 @@ impl PimClient {
         self.list_paged(&url, &filter).await
     }
 
-    /// List active assignment schedule instances at a specific scope, filtered to this principal.
     async fn list_active_at_scope(
         &self,
         scope: &str,
@@ -164,7 +115,6 @@ impl PimClient {
     }
 
     pub async fn fetch_roles(&self) -> Result<RoleFetch> {
-        // Build scope list from subscriptions
         let scopes: Vec<String> = self
             .subscriptions
             .iter()
@@ -178,11 +128,6 @@ impl PimClient {
             .into());
         }
 
-        // Query eligibility + active assignments per scope, a few scopes at a time, keeping
-        // each result paired with its scope so a failure can be reported instead of
-        // swallowed. Completion order does not matter: roles are sorted below.
-        // Scopes are streamed by value: borrowed items here trip a higher-ranked lifetime
-        // error when the future is passed to `tokio::spawn`.
         let results: Vec<_> = stream::iter(scopes)
             .map(|scope| async move {
                 let (eligible, active) = tokio::join!(
@@ -216,15 +161,16 @@ impl PimClient {
             }
         }
 
-        // Build subscription name lookup
         let sub_names: std::collections::HashMap<&str, &str> = self
             .subscriptions
             .iter()
             .map(|s| (s.id.as_str(), s.name.as_str()))
             .collect();
 
+        let mut seen_eligibility = std::collections::HashSet::new();
         let mut roles: Vec<PimRole> = eligible
             .into_iter()
+            .filter(|e| seen_eligibility.insert(e.id.to_ascii_lowercase()))
             .map(|e| {
                 let role_name = e
                     .properties
@@ -261,7 +207,6 @@ impl PimClient {
             })
             .collect();
 
-        // Mark active roles
         for assignment in &active {
             let is_activated = assignment
                 .properties
@@ -275,8 +220,12 @@ impl PimClient {
             }
 
             for role in &mut roles {
-                if role.role_definition_id == assignment.properties.role_definition_id
-                    && role.scope == assignment.properties.scope
+                if role
+                    .role_definition_id
+                    .eq_ignore_ascii_case(&assignment.properties.role_definition_id)
+                    && role
+                        .scope
+                        .eq_ignore_ascii_case(&assignment.properties.scope)
                 {
                     role.status = RoleStatus::Active {
                         expires_at: assignment.properties.end_date_time,
@@ -343,11 +292,7 @@ impl PimClient {
                 .into());
             }
 
-            return Err(PimError::Api {
-                status,
-                message: body_text,
-            }
-            .into());
+            return Err(PimError::api(status, &body_text).into());
         }
 
         Ok(())
@@ -370,26 +315,31 @@ impl PimClient {
                         .bearer_auth(&token),
                 )
                 .await;
-                let actions = match resp {
-                    Ok(r) if r.status().is_success() => {
-                        let text = r.text().await.unwrap_or_default();
-                        serde_json::from_str::<RoleDefinitionResponse>(&text)
-                            .map(|def| {
-                                def.properties
-                                    .permissions
-                                    .into_iter()
-                                    .flat_map(|p| p.actions)
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default()
+                let r = match resp {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        warn!("Role definition lookup for {id} returned {}", r.status());
+                        return None;
                     }
-                    _ => vec![],
+                    Err(e) => {
+                        warn!("Role definition lookup for {id} failed: {e}");
+                        return None;
+                    }
                 };
-                (id, actions)
+                let text = r.text().await.ok()?;
+                let def = serde_json::from_str::<RoleDefinitionResponse>(&text).ok()?;
+                let actions = def
+                    .properties
+                    .permissions
+                    .into_iter()
+                    .flat_map(|p| p.actions)
+                    .collect::<Vec<_>>();
+                Some((id, actions))
             }
         });
         Ok(stream::iter(futs)
             .buffer_unordered(MAX_CONCURRENT_LOOKUPS)
+            .filter_map(|entry| async move { entry })
             .collect()
             .await)
     }
@@ -434,18 +384,13 @@ impl PimClient {
                 .into());
             }
 
-            return Err(PimError::Api {
-                status,
-                message: body_text,
-            }
-            .into());
+            return Err(PimError::api(status, &body_text).into());
         }
 
         Ok(())
     }
 }
 
-/// Extract subscription ID from a scope string like /subscriptions/{id}/...
 fn extract_sub_id(scope: &str) -> Option<&str> {
     let parts: Vec<&str> = scope.split('/').collect();
     parts
