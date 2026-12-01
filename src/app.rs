@@ -7,14 +7,15 @@ use azure_core::credentials::TokenCredential;
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 
-use crate::client::auth::SubscriptionInfo;
-use crate::client::graph_credential::GraphCredential;
+use crate::client::accounts::{AccountStore, SavedAccount};
+use crate::client::auth::{AuthMode, SubscriptionInfo};
 use crate::client::jira::JiraIssue;
 use crate::client::jira_cache::JiraCache;
 use crate::client::models::{
     sort_group_roles, sort_resource_roles, ActivationRequest, PimRole, RoleFetch, RoleKey,
     RoleStatus, TicketInfo,
 };
+use crate::client::oauth::OAuthCredential;
 use crate::config::Config;
 
 pub const MAX_REFRESH_BACKOFF: u32 = 8;
@@ -22,7 +23,7 @@ pub const MAX_REFRESH_BACKOFF: u32 = 8;
 pub struct AuthData {
     pub http: reqwest::Client,
     pub credential: Arc<dyn TokenCredential>,
-    pub graph_credential: Arc<GraphCredential>,
+    pub graph_credential: Arc<OAuthCredential>,
     pub principal_id: String,
     pub user_display: String,
     pub subscriptions: Vec<SubscriptionInfo>,
@@ -49,6 +50,9 @@ pub enum BgEvent {
     },
     AuthReady(Result<AuthData, String>),
     RolePermissionsLoaded(Result<HashMap<String, Vec<String>>, String>),
+    /// Sign-in progress for Azure resources (browser prompt, device code)
+    AuthStatus(String),
+    /// Sign-in progress for Microsoft Graph (browser prompt, device code)
     GraphStatus(String),
     JiraIssuesLoaded(Result<Vec<JiraIssue>, String>),
     /// Lookup of a manually typed ticket number; `None` when it doesn't exist.
@@ -118,6 +122,10 @@ pub enum ActiveModal {
     },
     DeactivateConfirm {
         role: RoleKey,
+    },
+    /// Account picker; `selected` indexes saved accounts, then "add account".
+    Accounts {
+        selected: usize,
     },
     Help,
 }
@@ -387,6 +395,10 @@ pub struct App {
     pub resource_generation: u64,
     pub group_generation: u64,
     pub refresh_backoff: u32,
+    pub show_details: bool,
+    /// Saved accounts and the object ID of the one in use (browser sign-in).
+    pub accounts: Vec<SavedAccount>,
+    pub current_account: Option<String>,
 }
 
 impl App {
@@ -422,7 +434,60 @@ impl App {
             resource_generation: 0,
             group_generation: 0,
             refresh_backoff: 1,
+            show_details: true,
+            accounts: Vec::new(),
+            current_account: None,
         }
+    }
+
+    pub fn reload_accounts(&mut self) {
+        let store = AccountStore::load();
+        self.current_account = store.current;
+        self.accounts = store.accounts;
+    }
+
+    /// Opens the account picker, or explains how to switch in `cli` mode.
+    pub fn open_accounts(&mut self) {
+        if self.config.auth_mode() == AuthMode::Cli {
+            self.status_message =
+                "auth_mode is \"cli\": switch accounts with `az login`, then restart".to_string();
+            self.group_status_message = self.status_message.clone();
+            return;
+        }
+        self.reload_accounts();
+        let selected = self
+            .current_account
+            .as_ref()
+            .and_then(|oid| self.accounts.iter().position(|a| &a.oid == oid))
+            .unwrap_or(0);
+        self.modal = ActiveModal::Accounts { selected };
+    }
+
+    /// Drops everything tied to the signed-in account before signing in again.
+    /// A fresh channel means results from requests still in flight for the
+    /// old account are never applied.
+    pub fn reset_for_account_switch(&mut self) {
+        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+        self.bg_tx = bg_tx;
+        self.bg_rx = bg_rx;
+        self.auth = None;
+        self.user_display.clear();
+        self.roles.clear();
+        self.group_roles.clear();
+        self.role_permissions.clear();
+        self.groups_loaded = false;
+        self.groups_loading = false;
+        self.loading = true;
+        self.modal = ActiveModal::None;
+        self.selected = 0;
+        self.list_offset.set(0);
+        self.last_click = None;
+        self.refresh_backoff = 1;
+        self.detail_scroll = 0;
+        self.last_refresh = None;
+        self.status_message = "Signing in...".to_string();
+        self.group_status_message = "Waiting for sign-in...".to_string();
+        self.update_filtered_indices();
     }
 
     /// The open activation form, single or bulk.
@@ -507,6 +572,7 @@ impl App {
     pub fn switch_pane(&mut self) {
         self.active_pane = self.active_pane.toggle();
         self.selected = 0;
+        self.list_offset.set(0);
         self.detail_scroll = 0;
         self.filter_text.clear();
         self.update_filtered_indices();
@@ -625,7 +691,7 @@ impl App {
                 }
                 empty
             }
-            ActiveModal::Help | ActiveModal::None => false,
+            ActiveModal::Accounts { .. } | ActiveModal::Help | ActiveModal::None => false,
         };
         if closed {
             self.modal = ActiveModal::None;
@@ -822,6 +888,7 @@ impl App {
     pub fn handle_bg_event(&mut self, event: BgEvent) {
         match event {
             BgEvent::AuthReady(Ok(auth_data)) => {
+                self.reload_accounts();
                 self.user_display = auth_data.user_display.clone();
                 self.auth = Some(Arc::new(auth_data));
                 self.status_message = "Fetching roles...".to_string();
@@ -829,6 +896,7 @@ impl App {
             BgEvent::AuthReady(Err(e)) => {
                 self.loading = false;
                 self.status_message = format!("Auth failed: {e}");
+                self.group_status_message = self.status_message.clone();
             }
             BgEvent::RolesLoaded { generation, result } => {
                 if generation != self.resource_generation {
@@ -872,6 +940,11 @@ impl App {
                 self.role_permissions.extend(perms);
             }
             BgEvent::RolePermissionsLoaded(Err(_)) => {}
+            BgEvent::AuthStatus(msg) => {
+                // Both panes wait on this sign-in, so show it on either.
+                self.group_status_message = msg.clone();
+                self.status_message = msg;
+            }
             BgEvent::GraphStatus(msg) => {
                 self.group_status_message = msg;
             }

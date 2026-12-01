@@ -90,6 +90,18 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> EventAction {
             EventAction::None
         }
 
+        // Switch between saved accounts or sign in another one
+        KeyCode::Char('S') => {
+            app.open_accounts();
+            EventAction::None
+        }
+
+        // Show/hide the details panel
+        KeyCode::Char('i') => {
+            app.show_details = !app.show_details;
+            EventAction::None
+        }
+
         KeyCode::Char('?') => {
             app.modal = ActiveModal::Help;
             EventAction::None

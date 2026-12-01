@@ -113,6 +113,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     };
 
     let paragraph = Paragraph::new(content)
+        .wrap(Wrap { trim: false })
         .block(
             Block::default()
                 .borders(Borders::ALL)

@@ -1,120 +1,198 @@
+//! Modal dialogs. Each dialog is described once by [`content`]: its lines and
+//! which parts are clickable. Drawing and mouse hit-testing both use that
+//! description, so clicks always land on what is shown.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
 
 use crate::app::{ActivationForm, ActiveModal, App, ModalField};
+use crate::ui::{boxed_height, centered, wrapped_height};
+
+const ACTIVATE_WIDTH: u16 = 72;
+const DEACTIVATE_WIDTH: u16 = 60;
+const ACCOUNTS_WIDTH: u16 = 60;
+pub const HELP_WIDTH: u16 = 56;
+
+/// What a mouse click on a modal does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModalClick {
+    /// Focus this activation form field.
+    Field(ModalField),
+    /// Act as if this key was pressed in the modal.
+    Key(KeyEvent),
+    /// Close the modal, then act as if this key was pressed in the main view.
+    CloseThenKey(KeyEvent),
+    /// Highlight this row of the account picker.
+    AccountRow(usize),
+    /// The click was outside the modal.
+    Outside,
+}
+
+/// A clickable part of a modal: a whole line, or a column range of it.
+pub struct Target {
+    line: usize,
+    /// Columns within the line; `None` makes the whole line clickable.
+    cols: Option<(u16, u16)>,
+    click: ModalClick,
+}
+
+/// Everything needed to draw a modal and resolve clicks on it.
+pub struct ModalContent<'a> {
+    lines: Vec<Line<'a>>,
+    title: String,
+    color: Color,
+    max_width: u16,
+    targets: Vec<Target>,
+}
+
+pub fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+pub fn char_key(c: char) -> KeyEvent {
+    key(KeyCode::Char(c))
+}
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
+    let Some(content) = content(app) else {
+        return;
+    };
+    let modal_area = box_area(area, &content);
+    f.render_widget(Clear, modal_area);
+    let paragraph = Paragraph::new(content.lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(content.title)
+                .border_style(Style::default().fg(content.color)),
+        );
+    f.render_widget(paragraph, modal_area);
+}
+
+/// What clicking at `pos` does in the open modal, if anything.
+pub fn click_at(area: Rect, app: &App, pos: Position) -> Option<ModalClick> {
+    let content = content(app)?;
+    let modal = box_area(area, &content);
+    if !modal.contains(pos) {
+        return Some(ModalClick::Outside);
+    }
+    let inner_x = modal.x + 1;
+    let inner_width = modal.width.saturating_sub(2);
+    if pos.x < inner_x || pos.x >= inner_x + inner_width {
+        return None;
+    }
+    let col = pos.x - inner_x;
+    let last_row = modal.bottom().saturating_sub(1);
+
+    let lines = &content.lines;
+    content.targets.iter().find_map(|target| {
+        let row = modal.y + 1 + wrapped_height(&lines[..target.line], inner_width);
+        let rows = wrapped_height(&lines[target.line..=target.line], inner_width);
+        let hit = match target.cols {
+            None => pos.y >= row && pos.y < row + rows,
+            // Column ranges are only reliable when the line doesn't wrap.
+            Some((start, end)) => rows == 1 && pos.y == row && col >= start && col < end,
+        };
+        (hit && pos.y < last_row).then(|| target.click.clone())
+    })
+}
+
+fn box_area(area: Rect, content: &ModalContent) -> Rect {
+    let width = content.max_width.min(area.width);
+    centered(width, boxed_height(&content.lines, width), area)
+}
+
+fn content(app: &App) -> Option<ModalContent<'_>> {
     match &app.modal {
         ActiveModal::Activate { role, form } => {
-            let Some(role) = app.find_role(app.active_pane, role) else {
-                return;
-            };
-            render_activate_modal(
-                f,
-                area,
+            let role = app.find_role(app.active_pane, role)?;
+            Some(activate_content(
                 &role.role_name,
                 &role.scope_display_name,
                 form,
-                false,
-                1,
-            );
+                None,
+            ))
         }
         ActiveModal::BulkActivate { roles, form } => {
-            render_activate_modal(f, area, "Multiple Roles", "", form, true, roles.len());
+            Some(activate_content("", "", form, Some(roles.len())))
         }
         ActiveModal::DeactivateConfirm { role } => {
-            let Some(role) = app.find_role(app.active_pane, role) else {
-                return;
-            };
-            render_deactivate_modal(f, area, &role.role_name, &role.scope_display_name);
+            let role = app.find_role(app.active_pane, role)?;
+            Some(deactivate_content(
+                &role.role_name,
+                &role.scope_display_name,
+            ))
         }
-        ActiveModal::Help => {
-            crate::ui::help::render(f, area);
-        }
-        ActiveModal::None => {}
+        ActiveModal::Accounts { selected } => Some(accounts_content(app, *selected)),
+        ActiveModal::Help => Some(crate::ui::help::content()),
+        ActiveModal::None => None,
     }
 }
 
-fn activate_modal_area(area: Rect, form: &ActivationForm) -> Rect {
-    let height = if form.show_ticket { 50 } else { 40 };
-    centered_rect(50, height, area)
-}
-
-/// Line inside the border that each field is drawn on; mirrors the layout
-/// built in `render_activate_modal`.
-fn field_lines(form: &ActivationForm, is_bulk: bool) -> Vec<(u16, ModalField)> {
-    // Role + scope (or the bulk summary), then a blank line.
-    let mut line: u16 = if is_bulk { 2 } else { 3 };
-    let mut out = Vec::new();
-    for &field in form.fields() {
-        out.push((line, field));
-        line += 1;
-        let has_issue_line = form.current_issue().is_some() || !form.jira_issues.is_empty();
-        if field == ModalField::TicketNumber && has_issue_line {
-            line += 1;
+/// A row of buttons like `[Enter] Activate  [Esc] Cancel` on line `line`,
+/// plus their click targets.
+fn button_line(
+    line: usize,
+    buttons: &[(&'static str, &'static str, KeyEvent)],
+) -> (Line<'static>, Vec<Target>) {
+    let key_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let mut spans = Vec::new();
+    let mut targets = Vec::new();
+    let mut col: u16 = 0;
+    for (i, (key_label, label, event)) in buttons.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+            col += 2;
         }
+        let start = col;
+        let key_text = format!("[{key_label}]");
+        col += (key_text.chars().count() + 1 + label.chars().count()) as u16;
+        spans.push(Span::styled(key_text, key_style));
+        spans.push(Span::raw(format!(" {label}")));
+        targets.push(Target {
+            line,
+            cols: Some((start, col)),
+            click: ModalClick::Key(*event),
+        });
     }
-    out
+    (Line::from(spans), targets)
 }
 
-/// The form field under a mouse click, if any.
-pub fn activate_field_at(
-    area: Rect,
-    form: &ActivationForm,
-    is_bulk: bool,
-    pos: Position,
-) -> Option<ModalField> {
-    let modal = activate_modal_area(area, form);
-    let inside_x = pos.x > modal.x && pos.x < modal.right().saturating_sub(1);
-    let inside_y = pos.y > modal.y && pos.y < modal.bottom().saturating_sub(1);
-    if !inside_x || !inside_y {
-        return None;
-    }
-    let line = pos.y - modal.y - 1;
-    field_lines(form, is_bulk)
-        .into_iter()
-        .find_map(|(l, field)| (l == line).then_some(field))
+fn bold(text: &str) -> Span<'_> {
+    Span::styled(text, Style::default().add_modifier(Modifier::BOLD))
 }
 
-fn render_activate_modal(
-    f: &mut Frame,
-    area: Rect,
-    role_name: &str,
-    scope_name: &str,
-    form: &ActivationForm,
-    is_bulk: bool,
-    count: usize,
-) {
-    let modal_area = activate_modal_area(area, form);
-    f.render_widget(Clear, modal_area);
+fn dim_line(text: &str) -> Line<'_> {
+    Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)))
+}
 
-    let title = if is_bulk {
-        format!(" Activate {count} Roles ")
-    } else {
-        " Activate Role ".to_string()
-    };
-
+fn activate_content<'a>(
+    role_name: &'a str,
+    scope_name: &'a str,
+    form: &'a ActivationForm,
+    bulk_count: Option<usize>,
+) -> ModalContent<'a> {
     let mut lines = vec![];
+    let mut targets = vec![];
 
-    if !is_bulk {
-        lines.push(Line::from(vec![
-            Span::styled("Role: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(role_name),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Scope: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(scope_name),
-        ]));
-    } else {
-        lines.push(Line::from(Span::styled(
+    match bulk_count {
+        None => {
+            lines.push(Line::from(vec![bold("Role: "), Span::raw(role_name)]));
+            lines.push(Line::from(vec![bold("Scope: "), Span::raw(scope_name)]));
+        }
+        Some(count) => lines.push(Line::from(Span::styled(
             format!("Activating {count} selected roles"),
             Style::default().add_modifier(Modifier::BOLD),
-        )));
+        ))),
     }
 
     lines.push(Line::from(""));
@@ -127,6 +205,11 @@ fn render_activate_modal(
         } else {
             Style::default()
         };
+        targets.push(Target {
+            line: lines.len(),
+            cols: None,
+            click: ModalClick::Field(field),
+        });
         lines.push(Line::from(vec![
             Span::styled(
                 format!("{}: ", field.label()),
@@ -150,9 +233,15 @@ fn render_activate_modal(
                     .jira_selected
                     .map_or("-".to_string(), |i| (i + 1).to_string());
                 spans.push(Span::styled(
-                    format!("  ({position}/{} ↑/↓)", form.jira_issues.len()),
+                    format!("  ({position}/{} ←/→ or click)", form.jira_issues.len()),
                     Style::default().fg(Color::DarkGray),
                 ));
+                // Clicking the issue line steps to the next issue.
+                targets.push(Target {
+                    line: lines.len(),
+                    cols: None,
+                    click: ModalClick::Key(key(KeyCode::Right)),
+                });
             }
             if spans.len() > 1 {
                 lines.push(Line::from(spans));
@@ -160,34 +249,34 @@ fn render_activate_modal(
         }
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Tab/Shift+Tab: switch field  Enter: activate  Esc: cancel",
-        Style::default().fg(Color::DarkGray),
-    )));
-
-    let paragraph = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(Style::default().fg(Color::Cyan)),
+    lines.push(dim_line("↑/↓ or Tab: switch field"));
+    let (buttons, button_targets) = button_line(
+        lines.len(),
+        &[
+            ("Enter", "Activate", key(KeyCode::Enter)),
+            ("Esc", "Cancel", key(KeyCode::Esc)),
+        ],
     );
+    lines.push(buttons);
+    targets.extend(button_targets);
 
-    f.render_widget(paragraph, modal_area);
+    let title = match bulk_count {
+        Some(count) => format!(" Activate {count} Roles "),
+        None => " Activate Role ".to_string(),
+    };
+    ModalContent {
+        lines,
+        title,
+        color: Color::Cyan,
+        max_width: ACTIVATE_WIDTH,
+        targets,
+    }
 }
 
-fn render_deactivate_modal(f: &mut Frame, area: Rect, role_name: &str, scope_name: &str) {
-    let modal_area = centered_rect(45, 25, area);
-    f.render_widget(Clear, modal_area);
-
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("Role: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(role_name),
-        ]),
-        Line::from(vec![
-            Span::styled("Scope: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(scope_name),
-        ]),
+fn deactivate_content<'a>(role_name: &'a str, scope_name: &'a str) -> ModalContent<'a> {
+    let mut lines = vec![
+        Line::from(vec![bold("Role: "), Span::raw(role_name)]),
+        Line::from(vec![bold("Scope: "), Span::raw(scope_name)]),
         Line::from(""),
         Line::from(Span::styled(
             "Deactivate this role?",
@@ -196,65 +285,263 @@ fn render_deactivate_modal(f: &mut Frame, area: Rect, role_name: &str, scope_nam
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from(Span::styled(
-            "Enter: confirm  Esc: cancel",
-            Style::default().fg(Color::DarkGray),
-        )),
     ];
-
-    let paragraph = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Deactivate Role ")
-            .border_style(Style::default().fg(Color::Yellow)),
+    let (buttons, targets) = button_line(
+        lines.len(),
+        &[
+            ("Enter", "Deactivate", key(KeyCode::Enter)),
+            ("Esc", "Cancel", key(KeyCode::Esc)),
+        ],
     );
-
-    f.render_widget(paragraph, modal_area);
+    lines.push(buttons);
+    ModalContent {
+        lines,
+        title: " Deactivate Role ".to_string(),
+        color: Color::Yellow,
+        max_width: DEACTIVATE_WIDTH,
+        targets,
+    }
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let x = area.width.saturating_sub(area.width * percent_x / 100) / 2;
-    let y = area.height.saturating_sub(area.height * percent_y / 100) / 2;
-    let w = area.width * percent_x / 100;
-    let h = area.height * percent_y / 100;
-    Rect::new(area.x + x, area.y + y, w, h)
+fn accounts_content(app: &App, selected: usize) -> ModalContent<'_> {
+    let highlight = Style::default()
+        .bg(Color::DarkGray)
+        .add_modifier(Modifier::BOLD);
+
+    let mut lines = Vec::new();
+    let mut targets = Vec::new();
+    for (i, account) in app.accounts.iter().enumerate() {
+        let in_use = app.current_account.as_ref() == Some(&account.oid);
+        let style = if i == selected {
+            highlight
+        } else {
+            Style::default()
+        };
+        let mut spans = vec![Span::styled(
+            format!("{} {}", if in_use { "●" } else { " " }, account.upn),
+            style,
+        )];
+        if in_use {
+            spans.push(Span::styled(
+                "  (in use)",
+                Style::default().fg(Color::Green),
+            ));
+        }
+        targets.push(Target {
+            line: lines.len(),
+            cols: None,
+            click: ModalClick::AccountRow(i),
+        });
+        lines.push(Line::from(spans));
+    }
+    let add_row = app.accounts.len();
+    let add_style = if selected == add_row {
+        highlight
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
+    targets.push(Target {
+        line: lines.len(),
+        cols: None,
+        click: ModalClick::AccountRow(add_row),
+    });
+    lines.push(Line::from(Span::styled(
+        "+ Sign in with another account",
+        add_style,
+    )));
+    lines.push(Line::from(""));
+    lines.push(dim_line("↑/↓ or click to choose, double-click to switch"));
+    let (buttons, button_targets) = button_line(
+        lines.len(),
+        &[
+            ("Enter", "Switch", key(KeyCode::Enter)),
+            ("x", "Remove", char_key('x')),
+            ("Esc", "Close", key(KeyCode::Esc)),
+        ],
+    );
+    lines.push(buttons);
+    targets.extend(button_targets);
+
+    ModalContent {
+        lines,
+        title: " Accounts ".to_string(),
+        color: Color::Cyan,
+        max_width: ACCOUNTS_WIDTH,
+        targets,
+    }
+}
+
+/// Builds the help modal from `(keys, description, key to run)` rows. Rows
+/// with a key are clickable: they close help and run that key.
+pub fn help_content(
+    header: Vec<Line<'static>>,
+    rows: &[(&'static str, &'static str, Option<KeyEvent>)],
+    footer: Vec<Line<'static>>,
+) -> ModalContent<'static> {
+    let mut lines = header;
+    let mut targets = Vec::new();
+    for (keys, desc, event) in rows {
+        if let Some(event) = event {
+            // `?` only closes help; everything else runs after closing it.
+            let click = if event.code == KeyCode::Char('?') {
+                ModalClick::Key(key(KeyCode::Esc))
+            } else {
+                ModalClick::CloseThenKey(*event)
+            };
+            targets.push(Target {
+                line: lines.len(),
+                cols: None,
+                click,
+            });
+        }
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{keys:>14}"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::raw(*desc),
+        ]));
+    }
+    lines.extend(footer);
+    ModalContent {
+        lines,
+        title: " Help ".to_string(),
+        color: Color::Cyan,
+        max_width: HELP_WIDTH,
+        targets,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Pane;
+    use crate::client::accounts::SavedAccount;
+    use crate::client::models::{PimRole, RoleStatus, RoleType};
     use crate::config::Config;
     use ratatui::{backend::TestBackend, Terminal};
 
-    /// Clicking each field's row in the drawn modal focuses that field.
-    #[test]
-    fn clicks_land_on_the_drawn_field() {
+    fn app_with_role() -> App {
         let config = Config {
             ticket_fields_enabled: true,
             ..Config::default()
         };
-        let form = ActivationForm::new(&config);
-        let area = Rect::new(0, 0, 100, 40);
+        let mut app = App::new(config);
+        app.active_pane = Pane::Resources;
+        app.roles = vec![PimRole {
+            eligibility_id: "e".into(),
+            role_definition_id: "rd".into(),
+            principal_id: "p".into(),
+            scope: "/s/a".into(),
+            role_name: "A role name long enough to wrap in a narrow terminal window".into(),
+            scope_display_name: "Subscription A".into(),
+            role_type: RoleType::Resource,
+            group_id: None,
+            status: RoleStatus::Eligible,
+            selected: false,
+        }];
+        app.update_filtered_indices();
+        app
+    }
 
-        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
-        terminal
-            .draw(|f| render_activate_modal(f, area, "Reader", "/s/a", &form, false, 1))
-            .unwrap();
+    fn screen(app: &App, w: u16, h: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, w, h);
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render(f, area, app)).unwrap();
         let buf = terminal.backend().buffer().clone();
-        let modal = activate_modal_area(area, &form);
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
+            .collect()
+    }
 
-        for &field in form.fields() {
-            let label = format!("{}: ", field.label());
-            let row = (modal.y..modal.bottom())
-                .find(|&y| {
-                    let text: String = (modal.x..modal.right())
-                        .map(|x| buf[(x, y)].symbol().to_string())
-                        .collect();
-                    text.contains(&label)
-                })
-                .unwrap_or_else(|| panic!("{label} not drawn"));
-            let pos = Position::new(modal.x + 3, row);
-            assert_eq!(activate_field_at(area, &form, false, pos), Some(field));
+    /// Screen position of the first character of `text`.
+    fn find(screen: &[String], text: &str) -> Position {
+        for (y, line) in screen.iter().enumerate() {
+            if let Some(byte) = line.find(text) {
+                let x = line[..byte].chars().count();
+                return Position::new(x as u16, y as u16);
+            }
         }
+        panic!("{text:?} not drawn:\n{}", screen.join("\n"));
+    }
+
+    /// Clicking each field's label focuses that field, also when a long role
+    /// name wraps onto extra lines; the buttons send their keys.
+    #[test]
+    fn activate_clicks_land_on_what_is_drawn() {
+        let mut app = app_with_role();
+        app.open_activate_modal();
+
+        for (w, h) in [(100, 40), (40, 30)] {
+            let area = Rect::new(0, 0, w, h);
+            let screen = screen(&app, w, h);
+            let form = app.activation_form_mut().unwrap().clone();
+            for &field in form.fields() {
+                let pos = find(&screen, &format!("{}: ", field.label()));
+                assert_eq!(
+                    click_at(area, &app, Position::new(pos.x + 1, pos.y)),
+                    Some(ModalClick::Field(field)),
+                    "{w}x{h}"
+                );
+            }
+            for (label, code) in [
+                ("[Enter] Activate", KeyCode::Enter),
+                ("[Esc] Cancel", KeyCode::Esc),
+            ] {
+                let pos = find(&screen, label);
+                assert_eq!(
+                    click_at(area, &app, Position::new(pos.x + 2, pos.y)),
+                    Some(ModalClick::Key(key(code))),
+                    "{label} at {w}x{h}"
+                );
+            }
+            assert_eq!(
+                click_at(area, &app, Position::new(0, 0)),
+                Some(ModalClick::Outside)
+            );
+        }
+    }
+
+    #[test]
+    fn account_rows_and_buttons_are_clickable() {
+        let mut app = app_with_role();
+        app.accounts = ["me@example.com", "admin-me@example.com"]
+            .iter()
+            .map(|upn| SavedAccount {
+                oid: upn.to_string(),
+                upn: upn.to_string(),
+                tenant_id: "t".into(),
+            })
+            .collect();
+        app.current_account = Some("me@example.com".into());
+        app.modal = ActiveModal::Accounts { selected: 0 };
+
+        let area = Rect::new(0, 0, 80, 24);
+        let screen = screen(&app, 80, 24);
+        let pos = find(&screen, "admin-me@example.com");
+        assert_eq!(click_at(area, &app, pos), Some(ModalClick::AccountRow(1)));
+        let pos = find(&screen, "+ Sign in with another account");
+        assert_eq!(click_at(area, &app, pos), Some(ModalClick::AccountRow(2)));
+        let pos = find(&screen, "[x] Remove");
+        assert_eq!(
+            click_at(area, &app, pos),
+            Some(ModalClick::Key(char_key('x')))
+        );
+    }
+
+    #[test]
+    fn help_lines_run_their_key() {
+        let mut app = app_with_role();
+        app.modal = ActiveModal::Help;
+        let area = Rect::new(0, 0, 80, 40);
+        let screen = screen(&app, 80, 40);
+        let pos = find(&screen, "Bulk activate selected");
+        assert_eq!(
+            click_at(area, &app, pos),
+            Some(ModalClick::CloseThenKey(char_key('A')))
+        );
     }
 }

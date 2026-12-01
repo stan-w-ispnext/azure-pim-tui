@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 cargo build          # compile
-cargo run            # launch TUI (requires `az login` or `azd auth login` session)
-cargo test           # unit tests (app state transitions, hit-testing, parsing, token file permissions)
+cargo run            # launch TUI (signs in via browser; `auth_mode = "cli"` uses `az login`)
+cargo test           # unit tests (app state transitions, hit-testing, layout at various sizes, parsing, token files)
 ```
 
 ## Lint & Format
@@ -45,9 +45,9 @@ Async event-driven TUI using ratatui + crossterm + tokio. The app runs a 250ms t
 - **main.rs** — Logging setup, event loop, spawns async tasks. Routes keyboard events to `event.rs` (normal mode) or `event_modal.rs` (modal mode) and mouse events to `event_mouse.rs`. Owns `spawn_fetch(app, pane, delay)`, `handle_modal_action()`, and the refresh-after-action logic.
 - **terminal.rs** — Terminal enter/leave (raw mode, alternate screen, focus events, click-only mouse tracking) and the panic hook that restores it.
 - **app.rs** — `App` struct holds all state: roles, selection, filters, modal, auth data (`Arc<AuthData>`), fetch generations, refresh backoff. `BgEvent` enum carries results from background tasks back to the main loop. `handle_bg_event()` is the state transition handler.
-- **event.rs / event_modal.rs / event_mouse.rs** — Input dispatch split by context. Normal mode handles navigation, activation triggers, filter/view cycling. Modal mode handles field editing, Tab navigation, Enter/Esc. Mouse handles clicks, double-click, wheel.
-- **client/** — Azure API layer. `http.rs` builds the shared `reqwest::Client` (timeouts) and `send_with_retry` (429 + `Retry-After`). `error.rs` has `PimError`; `PimError::api()` extracts `code: message` from Azure error bodies. `auth.rs` uses `azure_identity::DeveloperToolsCredential` for auth. `pim.rs` makes REST calls to Azure Management API for resource roles. `group.rs` makes REST calls to Microsoft Graph API for PIM for Groups. `models.rs` has serde structs for both ARM (`2020-10-01`) and Graph API response shapes.
-- **ui/** — Rendering functions. `layout.rs` composes the 4-panel layout (title, role table, detail, status bar) via `areas()`, which mouse hit-testing reuses, and overlays modals. Each panel is a separate module.
+- **event.rs / event_modal.rs / event_mouse.rs** — Input dispatch split by context. Normal mode handles navigation, activation triggers, filter/view cycling. Modal mode handles field editing, Tab navigation, Enter/Esc. Mouse handles clicks, double-click, wheel; `event_mouse::handle_mouse` returns the `KeyEvent` a click stands for (buttons, status-bar hints, help lines, account name, double-click), which `main.rs` processes like a real key press so mouse and keyboard share one code path. Modal clickable regions come from `ui::modals` `ModalContent` targets, built alongside the drawn lines.
+- **client/** — Azure API layer. `http.rs` builds the shared `reqwest::Client` (timeouts) and `send_with_retry` (429 + `Retry-After`). `error.rs` has `PimError`; `PimError::api()` extracts `code: message` from Azure error bodies. `auth.rs` picks the ARM credential (`oauth.rs` browser sign-in or `azure_identity::DeveloperToolsCredential` in cli mode); `oauth.rs` is also the Graph credential and `accounts.rs` stores signed-in accounts. `pim.rs` makes REST calls to Azure Management API for resource roles. `group.rs` makes REST calls to Microsoft Graph API for PIM for Groups. `models.rs` has serde structs for both ARM (`2020-10-01`) and Graph API response shapes.
+- **ui/** — Rendering functions. `layout.rs` composes the layout (one-line title, role table, detail, status bar) via `areas(size, app)`, which mouse hit-testing reuses, and overlays modals. Below `NARROW_WIDTH` (100 cols) the detail panel stacks under the table or is hidden (`areas().detail` is then empty); columns, title parts and status-bar hints drop as width shrinks. Modals size to their content via `ui::centered` / `ui::boxed_height`; `modals::activate_field_at` uses the same lines and sizing for clicks. Each panel is a separate module.
 
 ### Role identity
 
@@ -55,7 +55,7 @@ Role vectors are replaced and re-sorted by every refresh, including while a moda
 
 ### Key Data Flow
 
-1. **Auth** — Startup spawns `get_auth_info()` which uses `azure_identity::DeveloperToolsCredential` (chains Azure CLI + Azure Developer CLI) to get a token. Principal ID and display name are extracted from JWT claims (`oid`, `upn`). Subscriptions are fetched via REST (`/subscriptions`). The credential object is stored in `Arc<AuthData>` and shared across tasks — it handles token refresh automatically.
+1. **Auth** — Startup calls `spawn_auth()` → `get_auth_info()`. In `browser` mode (default) `client/oauth.rs` `OAuthCredential`s are created for ARM (Azure CLI client ID) and Graph; if ARM has no usable cached/refreshable token, `sign_in_with()` signs in to ARM and then 302-redirects the same browser tab to the Graph authorize URL (login_hint = the ARM UPN), so the user sees one tab. Device code is the fallback (`PIM_AUTH=device`). In `cli` mode ARM uses `azure_identity::DeveloperToolsCredential`. Principal ID, tenant and display name come from the ARM token's JWT claims (`oid`, `tid`, `upn`); the Graph credential's `expect_account()` then rejects tokens for any other account. Signed-in accounts are remembered in `client/accounts.rs` (`accounts.json` index + `accounts/<oid>.<arm|graph>.json` token caches). `S` opens the account picker (`ActiveModal::Accounts`); choosing one sends `ModalAction::UseAccount`, which resets account state (fresh bg channel so in-flight results are dropped) and re-runs `spawn_auth` for that account.
 2. **Fetch** — `spawn_fetch()` runs resource or group fetches; the auto-refresh interval doubles (up to 8x) after partial or failed resource fetches. `PimClient::fetch_roles()` queries ARM `roleEligibilitySchedules` + `roleAssignmentScheduleInstances` per subscription. `GroupPimClient::fetch_group_roles()` queries Graph `identityGovernance/privilegedAccess/group/eligibilityScheduleInstances` + `assignmentScheduleInstances`. Results merge into a single `Vec<PimRole>` with `RoleType` discriminator.
 3. **Activate/Deactivate** — Routes by `RoleType`: Resource roles PUT to ARM `roleAssignmentScheduleRequests`, Group roles POST to Graph `privilegedAccess/group/assignmentScheduleRequests`. Both use the user's principal ID from JWT `oid` claim. The pane is refreshed 3s after each result arrives. `RoleAssignmentExists` counts as success.
 
@@ -82,6 +82,9 @@ Role vectors are replaced and re-sorted by every refresh, including while a moda
 `<config_dir>/azure-pim-tui/config.toml` — auto-created with defaults on first run. `<config_dir>` is `~/.config` if `~/.config/azure-pim-tui/` exists, otherwise `dirs::config_dir()`: `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows. The log file `azure-pim-tui.log` lives in the same directory and rotates to `.log.1` at 5MB.
 
 ```toml
+auth_mode = "browser"           # "browser": the TUI signs in itself; "cli": reuse your az/azd login
+tenant_id = ""                  # tenant ID or domain; empty = your account's home tenant
+arm_client_id = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"      # app used for Azure sign-in (Azure CLI)
 default_client_id = "14d82eec-204b-4c2f-b7e8-296a70dab67e"  # app used for Graph sign-in
 default_justification = "Local development"
 default_duration_hours = 8

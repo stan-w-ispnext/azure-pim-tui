@@ -2,8 +2,20 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::client::auth::AuthMode;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
+    /// `browser` (default): the TUI signs in itself, independent of the `az`
+    /// CLI. `cli`: reuse the `az` / `azd` login for Azure resources.
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    /// Tenant ID or domain to sign in to. Empty uses the account's home tenant.
+    #[serde(default)]
+    pub tenant_id: String,
+    /// App used for the Azure Resource Manager sign-in (Azure CLI by default).
+    #[serde(default = "default_arm_client_id")]
+    pub arm_client_id: String,
     #[serde(default = "default_client_id")]
     pub default_client_id: String,
     #[serde(default = "default_justification")]
@@ -32,6 +44,14 @@ pub struct Config {
     pub jira_api_token: String,
     #[serde(default = "default_jira_jql")]
     pub jira_jql: String,
+}
+
+fn default_auth_mode() -> String {
+    "browser".to_string()
+}
+
+fn default_arm_client_id() -> String {
+    crate::client::oauth::AZURE_CLI_CLIENT_ID.to_string()
 }
 
 /// Microsoft Graph Command Line Tools app ID — first-party Microsoft app with
@@ -63,6 +83,9 @@ fn default_jira_jql() -> String {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            auth_mode: default_auth_mode(),
+            tenant_id: String::new(),
+            arm_client_id: default_arm_client_id(),
             default_client_id: default_client_id(),
             default_justification: default_justification(),
             default_duration_hours: default_duration_hours(),
@@ -79,6 +102,14 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn auth_mode(&self) -> AuthMode {
+        if self.auth_mode.eq_ignore_ascii_case("cli") {
+            AuthMode::Cli
+        } else {
+            AuthMode::Browser
+        }
+    }
+
     /// Jira `(url, email, api_token)` when the integration is fully configured.
     pub fn jira_credentials(&self) -> Option<(String, String, String)> {
         let token = if self.jira_api_token.is_empty() {

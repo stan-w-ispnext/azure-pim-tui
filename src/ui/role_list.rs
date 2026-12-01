@@ -2,10 +2,10 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use ratatui::{
-    layout::{Position, Rect},
+    layout::{Constraint, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Row, Table},
+    widgets::{Block, Borders, Paragraph, Row, Table, Wrap},
     Frame,
 };
 
@@ -60,14 +60,48 @@ fn scope_colors(roles: &[PimRole]) -> HashMap<&str, Color> {
     colors
 }
 
+/// Below these widths the Scope (resources) or Access (groups) column is
+/// dropped so the role name stays readable; it is still in the details panel.
+const SCOPE_COLUMN_MIN_WIDTH: u16 = 80;
+const ACCESS_COLUMN_MIN_WIDTH: u16 = 50;
+
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let is_groups = app.active_pane == Pane::Groups;
+    let show_second = if is_groups {
+        area.width >= ACCESS_COLUMN_MIN_WIDTH
+    } else {
+        area.width >= SCOPE_COLUMN_MIN_WIDTH
+    };
 
-    let header_cols = if is_groups {
+    let pane_label = app.active_pane.label();
+    let title = if app.filter_text.is_empty() {
+        format!(" {pane_label} ")
+    } else {
+        format!(" {pane_label} [/{}] ", app.filter_text)
+    };
+    let border_color = if is_groups {
+        Color::Magenta
+    } else {
+        Color::Cyan
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(border_color));
+
+    if app.filtered_indices.is_empty() {
+        render_empty(f, area, app, block);
+        return;
+    }
+
+    let mut header_cols = if is_groups {
         vec!["", "Group", "Access", "Status", "Expires"]
     } else {
         vec!["", "Role", "Scope", "Status", "Expires"]
     };
+    if !show_second {
+        header_cols.remove(2);
+    }
 
     let header = Row::new(header_cols)
         .style(
@@ -155,49 +189,65 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 Style::default()
             };
 
-            Row::new(vec![
+            let mut cells = vec![
                 Line::from(selector),
                 Line::from(col1),
                 Line::from(Span::styled(col2, col2_style)),
                 Line::from(status_span),
                 Line::from(expires),
-            ])
-            .style(style)
+            ];
+            if !show_second {
+                cells.remove(2);
+            }
+            Row::new(cells).style(style)
         })
         .collect();
 
-    let widths = [
-        ratatui::layout::Constraint::Length(SELECTOR_WIDTH),
-        ratatui::layout::Constraint::Percentage(35),
-        ratatui::layout::Constraint::Percentage(25),
-        ratatui::layout::Constraint::Length(12),
-        ratatui::layout::Constraint::Length(10),
+    // Name takes the spare width; fixed columns fit their longest value
+    // ("Activating", "12h 05m").
+    let second = if is_groups {
+        Constraint::Length(6)
+    } else {
+        Constraint::Fill(2)
+    };
+    let mut widths = vec![
+        Constraint::Length(SELECTOR_WIDTH),
+        Constraint::Fill(3),
+        second,
+        Constraint::Length(10),
+        Constraint::Length(7),
     ];
-
-    let pane_label = app.active_pane.label();
-    let title = if app.filter_text.is_empty() {
-        format!(" {pane_label} ")
-    } else {
-        format!(" {pane_label} [/{}] ", app.filter_text)
-    };
-
-    let border_color = if is_groups {
-        Color::Magenta
-    } else {
-        Color::Cyan
-    };
+    if !show_second {
+        widths.remove(2);
+    }
 
     let table = Table::new(rows, widths)
+        .column_spacing(2)
         .header(header)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .border_style(Style::default().fg(border_color)),
-        )
-        .row_highlight_style(Style::default().bg(Color::DarkGray));
+        .block(block);
 
     f.render_widget(table, area);
+}
+
+/// Shown instead of the table when there is nothing to list, so long sign-in
+/// prompts (device code, sign-in URL) wrap and stay readable.
+fn render_empty(f: &mut Frame, area: Rect, app: &App, block: Block) {
+    let status = app.active_status();
+    let (text, color) = if !app.active_roles().is_empty() {
+        (
+            "No roles match the current filter".to_string(),
+            Color::DarkGray,
+        )
+    } else if app.active_loading() || app.auth.is_none() || status != "Ready" {
+        (status.to_string(), Color::Yellow)
+    } else {
+        ("No roles found".to_string(), Color::DarkGray)
+    };
+    let paragraph = Paragraph::new(text)
+        .style(Style::default().fg(color))
+        .wrap(Wrap { trim: false })
+        .block(block);
+    f.render_widget(paragraph, area);
 }
 
 #[cfg(test)]

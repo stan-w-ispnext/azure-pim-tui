@@ -1,23 +1,28 @@
+//! Mouse input. Clicks on buttons, hints, help lines and the account name
+//! resolve to the key they stand for, which the caller then handles exactly
+//! like a key press, so mouse and keyboard behave the same.
+
 use std::time::{Duration, Instant};
 
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
 use crate::app::{ActiveModal, App};
-use crate::ui::{layout, modals, role_list};
+use crate::ui::modals::{self, char_key, key, ModalClick};
+use crate::ui::{layout, role_list, status_bar};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const DETAIL_SCROLL_STEP: usize = 3;
 
-pub fn handle_mouse(app: &mut App, mouse: MouseEvent, size: Rect) {
+/// Handles a mouse event. Returns a key to process as if it was pressed.
+pub fn handle_mouse(app: &mut App, mouse: MouseEvent, size: Rect) -> Option<KeyEvent> {
     let pos = Position::new(mouse.column, mouse.row);
 
     if app.modal != ActiveModal::None {
-        handle_modal_mouse(app, mouse.kind, pos, size);
-        return;
+        return handle_modal_mouse(app, mouse.kind, pos, size);
     }
 
-    let areas = layout::areas(size);
+    let areas = layout::areas(size, app);
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
@@ -26,15 +31,21 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent, size: Rect) {
                     app.switch_pane();
                     app.last_click = None;
                 }
-                return;
+                return None;
+            }
+            if areas.account.contains(pos) {
+                return Some(char_key('S'));
+            }
+            if let Some((_, event)) = status_bar::buttons(areas.status_bar, app)
+                .into_iter()
+                .find(|(rect, _)| rect.contains(pos))
+            {
+                return Some(event);
             }
 
-            let Some(row) = role_list::row_at(areas.role_list, pos) else {
-                return;
-            };
-            let row = row + app.list_offset.get();
+            let row = role_list::row_at(areas.role_list, pos)? + app.list_offset.get();
             if row >= app.filtered_indices.len() {
-                return;
+                return None;
             }
 
             app.select(row);
@@ -42,20 +53,13 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent, size: Rect) {
             if role_list::in_selector_column(areas.role_list, pos) {
                 app.toggle_selected();
                 app.last_click = None;
-                return;
+                return None;
             }
 
-            let now = Instant::now();
-            let is_double = matches!(
-                app.last_click,
-                Some((at, r)) if r == row && now.duration_since(at) <= DOUBLE_CLICK
-            );
-            if is_double {
-                app.last_click = None;
-                app.open_activate_modal();
-            } else {
-                app.last_click = Some((now, row));
+            if is_double_click(app, row) {
+                return Some(char_key('a'));
             }
+            None
         }
         MouseEventKind::ScrollDown => {
             if areas.role_list.contains(pos) {
@@ -63,6 +67,7 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent, size: Rect) {
             } else if areas.detail.contains(pos) {
                 app.detail_scroll = app.detail_scroll.saturating_add(DETAIL_SCROLL_STEP);
             }
+            None
         }
         MouseEventKind::ScrollUp => {
             if areas.role_list.contains(pos) {
@@ -70,28 +75,63 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent, size: Rect) {
             } else if areas.detail.contains(pos) {
                 app.detail_scroll = app.detail_scroll.saturating_sub(DETAIL_SCROLL_STEP);
             }
+            None
         }
-        _ => {}
+        _ => None,
     }
 }
 
-fn handle_modal_mouse(app: &mut App, kind: MouseEventKind, pos: Position, size: Rect) {
-    if !matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
-        return;
+/// Records a click on `row`; true when it completes a double-click.
+fn is_double_click(app: &mut App, row: usize) -> bool {
+    let now = Instant::now();
+    let double = matches!(
+        app.last_click,
+        Some((at, r)) if r == row && now.duration_since(at) <= DOUBLE_CLICK
+    );
+    app.last_click = if double { None } else { Some((now, row)) };
+    double
+}
+
+fn handle_modal_mouse(
+    app: &mut App,
+    kind: MouseEventKind,
+    pos: Position,
+    size: Rect,
+) -> Option<KeyEvent> {
+    match kind {
+        MouseEventKind::Down(MouseButton::Left) => {}
+        // The wheel moves through the account list.
+        MouseEventKind::ScrollDown if matches!(app.modal, ActiveModal::Accounts { .. }) => {
+            return Some(key(KeyCode::Down));
+        }
+        MouseEventKind::ScrollUp if matches!(app.modal, ActiveModal::Accounts { .. }) => {
+            return Some(key(KeyCode::Up));
+        }
+        _ => return None,
     }
 
-    match &mut app.modal {
-        ActiveModal::Activate { form, .. } => {
-            if let Some(field) = modals::activate_field_at(size, form, false, pos) {
+    match modals::click_at(size, app, pos)? {
+        ModalClick::Field(field) => {
+            if let Some(form) = app.activation_form_mut() {
                 form.focused = field;
             }
+            None
         }
-        ActiveModal::BulkActivate { form, .. } => {
-            if let Some(field) = modals::activate_field_at(size, form, true, pos) {
-                form.focused = field;
+        ModalClick::Key(event) => Some(event),
+        ModalClick::CloseThenKey(event) => {
+            app.modal = ActiveModal::None;
+            Some(event)
+        }
+        ModalClick::AccountRow(row) => {
+            if let ActiveModal::Accounts { selected } = &mut app.modal {
+                *selected = row;
             }
+            // Double-click switches, like Enter.
+            is_double_click(app, row).then(|| key(KeyCode::Enter))
         }
-        ActiveModal::Help => app.modal = ActiveModal::None,
-        ActiveModal::DeactivateConfirm { .. } | ActiveModal::None => {}
+        ModalClick::Outside => {
+            app.last_click = None;
+            Some(key(KeyCode::Esc))
+        }
     }
 }

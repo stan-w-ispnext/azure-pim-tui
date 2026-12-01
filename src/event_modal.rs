@@ -1,6 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::{ActivationForm, ActiveModal, App, ModalField, Pane};
+use crate::client::accounts::AccountStore;
 use crate::client::jira_cache::JiraCache;
 use crate::client::models::{ActivationRequest, PimRole};
 
@@ -20,8 +21,16 @@ pub fn handle_modal_key(app: &mut App, key: KeyEvent) -> Option<ModalAction> {
                     form.cycle_focus(false);
                     None
                 }
-                KeyCode::Up | KeyCode::Down if form.focused == ModalField::TicketNumber => {
-                    form.cycle_jira_issue(key.code == KeyCode::Down);
+                KeyCode::Down => {
+                    form.cycle_focus(true);
+                    None
+                }
+                KeyCode::Up => {
+                    form.cycle_focus(false);
+                    None
+                }
+                KeyCode::Left | KeyCode::Right if form.focused == ModalField::TicketNumber => {
+                    form.cycle_jira_issue(key.code == KeyCode::Right);
                     None
                 }
                 KeyCode::Enter => {
@@ -74,6 +83,48 @@ pub fn handle_modal_key(app: &mut App, key: KeyEvent) -> Option<ModalAction> {
             }
             _ => None,
         },
+        ActiveModal::Accounts { selected } => {
+            // Saved accounts, then "sign in with another account".
+            let count = app.accounts.len() + 1;
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.modal = ActiveModal::None;
+                    None
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    *selected = (*selected + 1) % count;
+                    None
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    *selected = (*selected + count - 1) % count;
+                    None
+                }
+                KeyCode::Enter => {
+                    let account = app.accounts.get(*selected).map(|a| a.oid.clone());
+                    app.modal = ActiveModal::None;
+                    let already_using =
+                        account.is_some() && account == app.current_account && app.auth.is_some();
+                    (!already_using).then_some(ModalAction::UseAccount(account))
+                }
+                KeyCode::Char('x') | KeyCode::Delete => {
+                    let account = app.accounts.get(*selected)?;
+                    if Some(&account.oid) == app.current_account.as_ref() {
+                        app.status_message =
+                            "Switch to another account before removing this one".to_string();
+                        app.group_status_message = app.status_message.clone();
+                    } else {
+                        AccountStore::forget(&account.oid);
+                        app.reload_accounts();
+                        let count = app.accounts.len() + 1;
+                        if let ActiveModal::Accounts { selected } = &mut app.modal {
+                            *selected = (*selected).min(count - 1);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
         ActiveModal::Help => {
             app.modal = ActiveModal::None;
             None
@@ -109,4 +160,6 @@ pub enum ModalAction {
         pane: Pane,
         role: PimRole,
     },
+    /// Switch to a saved account (object ID), or sign in a new one (`None`).
+    UseAccount(Option<String>),
 }

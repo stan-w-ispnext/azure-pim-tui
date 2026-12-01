@@ -15,7 +15,8 @@ Activate Azure PIM roles from your terminal. No portal clicking, no context swit
 
 ## Prerequisites
 
-- [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli) — logged in via `az login`
+- A web browser to sign in. The TUI signs in on its own, so it can use a different account (for example your admin account) than the one your `az` CLI is logged in as.
+- Optional: [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli), only if you set `auth_mode = "cli"` to reuse your `az login` session.
 
 ## Install
 
@@ -63,10 +64,12 @@ azure-pim-tui
 | `/` | Search by name |
 | `v` | Cycle view: all / eligible / active |
 | `Ctrl+d` / `Ctrl+u` | Scroll detail panel |
+| `i` | Show / hide detail panel |
+| `S` | Switch between saved accounts, add or remove one |
 | `?` | Help |
 | `q` / `Ctrl+C` | Quit |
 
-In the activation modal: `Tab` switches fields, `Enter` confirms, `Esc` cancels.
+In the activation modal: `↑`/`↓` or `Tab` switch fields, `←`/`→` step through your Jira issues in the ticket number field, `Enter` confirms, `Esc` cancels.
 
 ### Mouse
 
@@ -75,9 +78,16 @@ In the activation modal: `Tab` switches fields, `Enter` confirms, `Esc` cancels.
 | Click row | Select role |
 | Double-click row | Activate role |
 | Click `●` column | Toggle selection for bulk ops |
-| Click `Resources` / `Groups` tab | Switch pane |
+| Click `Groups` / `Resources` tab | Switch pane |
+| Click your account name in the title | Open the account picker |
+| Click a key hint in the status bar | Run it (e.g. `?:help`, `r:refresh`, `d:deactivate`) |
+| Click a line in the help screen | Run that shortcut (bulk activate, filter, view, quit, …) |
 | Scroll wheel | Move selection in role list / scroll detail panel |
 | Click field in activation modal | Focus field |
+| Click the Jira issue line in activation modal | Next issue |
+| Click `[Enter] …` / `[Esc] …` buttons in dialogs | Confirm / cancel |
+| Account picker: click / double-click an account | Highlight / switch to it |
+| Click outside a dialog | Close it |
 
 Mouse capture disables the terminal's native text selection. Hold `Shift` (or `Option` in iTerm2/Terminal.app) while dragging to select text, or set `mouse = false` in the config.
 
@@ -94,6 +104,9 @@ A config file is created on first run at `azure-pim-tui/config.toml` in your OS 
 If `~/.config/azure-pim-tui/` already exists it is used instead, on every OS.
 
 ```toml
+auth_mode = "browser"           # "browser": the TUI signs in itself; "cli": reuse your az/azd login
+tenant_id = ""                  # tenant ID or domain; empty = your account's home tenant
+arm_client_id = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"      # app used for Azure sign-in (Azure CLI)
 default_client_id = "14d82eec-204b-4c2f-b7e8-296a70dab67e"  # app used for Graph sign-in
 default_justification = "Local development"
 default_duration_hours = 8
@@ -109,7 +122,7 @@ jira_jql = "assignee = currentUser() AND status = 'In Progress' ORDER BY updated
 
 ## How it works
 
-1. Authenticates with your existing `az login` session (nothing stored)
+1. Signs you in through your browser (or device code with `PIM_AUTH=device`) and caches the tokens in your config directory. Azure resources and PIM for Groups always use the same account, and both are signed in in a single browser tab. Every account you sign in with is remembered: press `S` to switch between them without signing in again, add another, or remove one with `x`. With `auth_mode = "cli"` it uses your `az login` session instead.
 2. Queries eligible roles and active assignments across all your subscriptions
 3. Fetches role permissions in the background so you can see what each role allows
 4. Activations and deactivations hit the ARM or Graph API depending on the role type

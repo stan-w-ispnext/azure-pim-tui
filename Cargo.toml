@@ -1,6 +1,6 @@
 [package]
 name = "azure-pim-tui"
-version = "0.0.8"
+version = "0.1.1"
 edition = "2021"
 authors = ["Karl Solgård <karl@solgard.solutions>", "Stan van de Wiel <stan.vandewiel@ispnext.com>"]
 description = "A terminal UI for managing Azure PIM role activations"
