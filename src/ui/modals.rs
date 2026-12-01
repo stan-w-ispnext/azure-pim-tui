@@ -2,11 +2,16 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
 
 use crate::app::{ActivationForm, ActiveModal, App, ModalField};
+use crate::ui::{boxed_height, centered};
+
+const ACTIVATE_WIDTH: u16 = 72;
+const DEACTIVATE_WIDTH: u16 = 60;
+const ACCOUNTS_WIDTH: u16 = 60;
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     match &app.modal {
@@ -29,6 +34,9 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             let role = &app.active_roles()[*role_index];
             render_deactivate_modal(f, area, &role.role_name, &role.scope_display_name);
         }
+        ActiveModal::Accounts { selected } => {
+            render_accounts_modal(f, area, app, *selected);
+        }
         ActiveModal::Help => {
             crate::ui::help::render(f, area);
         }
@@ -45,10 +53,6 @@ fn render_activate_modal(
     is_bulk: bool,
     count: usize,
 ) {
-    let height = if form.show_ticket { 50 } else { 40 };
-    let modal_area = centered_rect(50, height, area);
-    f.render_widget(Clear, modal_area);
-
     let title = if is_bulk {
         format!(" Activate {count} Roles ")
     } else {
@@ -121,20 +125,10 @@ fn render_activate_modal(
         Style::default().fg(Color::DarkGray),
     )));
 
-    let paragraph = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(Style::default().fg(Color::Cyan)),
-    );
-
-    f.render_widget(paragraph, modal_area);
+    render_box(f, area, lines, title, Color::Cyan, ACTIVATE_WIDTH);
 }
 
 fn render_deactivate_modal(f: &mut Frame, area: Rect, role_name: &str, scope_name: &str) {
-    let modal_area = centered_rect(45, 25, area);
-    f.render_widget(Clear, modal_area);
-
     let lines = vec![
         Line::from(vec![
             Span::styled("Role: ", Style::default().add_modifier(Modifier::BOLD)),
@@ -158,20 +152,86 @@ fn render_deactivate_modal(f: &mut Frame, area: Rect, role_name: &str, scope_nam
         )),
     ];
 
-    let paragraph = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Deactivate Role ")
-            .border_style(Style::default().fg(Color::Yellow)),
+    render_box(
+        f,
+        area,
+        lines,
+        " Deactivate Role ".to_string(),
+        Color::Yellow,
+        DEACTIVATE_WIDTH,
     );
-
-    f.render_widget(paragraph, modal_area);
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let x = area.width.saturating_sub(area.width * percent_x / 100) / 2;
-    let y = area.height.saturating_sub(area.height * percent_y / 100) / 2;
-    let w = area.width * percent_x / 100;
-    let h = area.height * percent_y / 100;
-    Rect::new(area.x + x, area.y + y, w, h)
+fn render_accounts_modal(f: &mut Frame, area: Rect, app: &App, selected: usize) {
+    let highlight = Style::default()
+        .bg(Color::DarkGray)
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::DarkGray);
+
+    let mut lines = Vec::new();
+    for (i, account) in app.accounts.iter().enumerate() {
+        let in_use = app.current_account.as_ref() == Some(&account.oid);
+        let style = if i == selected {
+            highlight
+        } else {
+            Style::default()
+        };
+        let mut spans = vec![Span::styled(
+            format!("{} {}", if in_use { "●" } else { " " }, account.upn),
+            style,
+        )];
+        if in_use {
+            spans.push(Span::styled(
+                "  (in use)",
+                Style::default().fg(Color::Green),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    let add_style = if selected == app.accounts.len() {
+        highlight
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
+    lines.push(Line::from(Span::styled(
+        "+ Sign in with another account",
+        add_style,
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑/↓: choose  Enter: switch  x: remove  Esc: close",
+        dim,
+    )));
+
+    render_box(
+        f,
+        area,
+        lines,
+        " Accounts ".to_string(),
+        Color::Cyan,
+        ACCOUNTS_WIDTH,
+    );
+}
+
+/// Draws `lines` in a bordered box sized to its content, at most `max_width`
+/// wide and never larger than the terminal. Long lines wrap.
+fn render_box(
+    f: &mut Frame,
+    area: Rect,
+    lines: Vec<Line>,
+    title: String,
+    color: Color,
+    max_width: u16,
+) {
+    let width = max_width.min(area.width);
+    let modal_area = centered(width, boxed_height(&lines, width), area);
+    f.render_widget(Clear, modal_area);
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(color)),
+    );
+    f.render_widget(paragraph, modal_area);
 }

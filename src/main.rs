@@ -19,12 +19,13 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 use app::{ActiveModal, App, AuthData, BgEvent, Pane};
-use client::auth;
-use client::graph_credential::GraphCredential;
+use client::accounts::{self, AccountStore};
+use client::auth::{self, AuthOptions};
 use client::group::GroupPimClient;
 use client::jira::JiraClient;
 use client::jira_cache::Lookup;
 use client::models::RoleType;
+use client::oauth::StatusFn;
 use client::pim::PimClient;
 use event::EventAction;
 use event_modal::ModalAction;
@@ -57,43 +58,10 @@ async fn main() -> Result<()> {
 
     let config = config::Config::load()?;
     let auto_refresh = Duration::from_secs(config.auto_refresh_secs);
-    let client_id = config.default_client_id.clone();
     let mut app = App::new(config);
-
-    // Spawn auth in background
-    let tx = app.bg_tx.clone();
-    tokio::spawn(async move {
-        match auth::get_auth_info().await {
-            Ok(info) => {
-                // Create a channel for GraphCredential to send status messages
-                // (device code prompts) back to the TUI
-                let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel();
-                let bg_tx = tx.clone();
-                tokio::spawn(async move {
-                    while let Some(msg) = status_rx.recv().await {
-                        let _ = bg_tx.send(BgEvent::GraphStatus(msg));
-                    }
-                });
-
-                let graph_credential = Arc::new(GraphCredential::new(
-                    info.tenant_id,
-                    client_id,
-                    Some(status_tx),
-                ));
-
-                let _ = tx.send(BgEvent::AuthReady(Ok(AuthData {
-                    credential: info.credential,
-                    graph_credential,
-                    principal_id: info.principal_id,
-                    user_display: info.user_display,
-                    subscriptions: info.subscriptions,
-                })));
-            }
-            Err(e) => {
-                let _ = tx.send(BgEvent::AuthReady(Err(e.to_string())));
-            }
-        }
-    });
+    accounts::remove_legacy_caches();
+    let current = AccountStore::load().current;
+    spawn_auth(&mut app, current, false);
 
     // Setup terminal
     enable_raw_mode()?;
@@ -200,8 +168,17 @@ async fn run_app(
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
                     terminal.clear()?;
                 } else if app.modal != ActiveModal::None {
-                    if let Some(action) = event_modal::handle_modal_key(app, key) {
-                        handle_modal_action(app, action);
+                    match event_modal::handle_modal_key(app, key) {
+                        Some(ModalAction::UseAccount(account)) => {
+                            let select_account = account.is_none();
+                            app.reset_for_account_switch();
+                            spawn_auth(app, account, select_account);
+                            last_refresh = Instant::now();
+                            needs_fetch = false;
+                            needs_permissions_fetch = false;
+                        }
+                        Some(action) => handle_modal_action(app, action),
+                        None => {}
                     }
                 } else {
                     let action = event::handle_key(app, key);
@@ -241,6 +218,41 @@ async fn run_app(
             return Ok(());
         }
     }
+}
+
+/// Signs in as `account` (a saved account's object ID; `None` signs in a new
+/// account) and reports the result as `BgEvent::AuthReady`.
+fn spawn_auth(app: &mut App, account: Option<String>, select_account: bool) {
+    let tx = app.bg_tx.clone();
+    let status_tx = tx.clone();
+    let status: StatusFn = Arc::new(move |msg| {
+        let _ = status_tx.send(BgEvent::AuthStatus(msg));
+    });
+    let graph_tx = tx.clone();
+    let graph_status: StatusFn = Arc::new(move |msg| {
+        let _ = graph_tx.send(BgEvent::GraphStatus(msg));
+    });
+    let opts = AuthOptions {
+        mode: app.config.auth_mode(),
+        tenant: app.config.tenant_id.clone(),
+        arm_client_id: app.config.arm_client_id.clone(),
+        graph_client_id: app.config.default_client_id.clone(),
+        account,
+        select_account,
+        status: Some(status),
+        graph_status: Some(graph_status),
+    };
+
+    tokio::spawn(async move {
+        let result = auth::get_auth_info(opts).await.map(|info| AuthData {
+            credential: info.credential,
+            graph_credential: info.graph_credential,
+            principal_id: info.principal_id,
+            user_display: info.user_display,
+            subscriptions: info.subscriptions,
+        });
+        let _ = tx.send(BgEvent::AuthReady(result.map_err(|e| format!("{e:#}"))));
+    });
 }
 
 fn spawn_fetch_resources(app: &mut App) {
@@ -405,6 +417,8 @@ fn handle_modal_action(app: &mut App, action: ModalAction) {
                 });
             }
         }
+        // Handled by the event loop, which owns the refresh timers.
+        ModalAction::UseAccount(_) => return,
         ModalAction::Deactivate { index } => {
             let tx = app.bg_tx.clone();
             let role = app.active_roles()[index].clone();

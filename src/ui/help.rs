@@ -2,13 +2,15 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
 
-pub fn render(f: &mut Frame, area: Rect) {
-    let help_area = centered_rect(60, 70, area);
+use crate::ui::{boxed_height, centered};
 
+const HELP_WIDTH: u16 = 52;
+
+pub fn render(f: &mut Frame, area: Rect) {
     let lines = vec![
         Line::from(Span::styled(
             "Keyboard Shortcuts",
@@ -29,6 +31,9 @@ pub fn render(f: &mut Frame, area: Rect) {
         help_line("/", "Filter roles"),
         help_line("Esc", "Clear filter / close modal"),
         help_line("v", "Cycle view: all/eligible/active"),
+        help_line("i", "Show/hide details panel"),
+        help_line("Ctrl+D/U", "Scroll details"),
+        help_line("S (Shift)", "Switch or add account"),
         help_line("?", "Toggle help"),
         help_line("Ctrl+L", "Redraw screen"),
         help_line("q / Ctrl+C", "Quit"),
@@ -39,8 +44,10 @@ pub fn render(f: &mut Frame, area: Rect) {
         )),
     ];
 
+    let width = HELP_WIDTH.min(area.width);
+    let help_area = centered(width, boxed_height(&lines, width), area);
     f.render_widget(Clear, help_area);
-    let paragraph = Paragraph::new(lines).block(
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
             .title(" Help ")
@@ -60,12 +67,4 @@ fn help_line<'a>(key: &'a str, desc: &'a str) -> Line<'a> {
         Span::raw("  "),
         Span::raw(desc),
     ])
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let x = area.width.saturating_sub(area.width * percent_x / 100) / 2;
-    let y = area.height.saturating_sub(area.height * percent_y / 100) / 2;
-    let w = area.width * percent_x / 100;
-    let h = area.height * percent_y / 100;
-    Rect::new(area.x + x, area.y + y, w, h)
 }

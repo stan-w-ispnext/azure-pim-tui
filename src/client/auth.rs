@@ -6,21 +6,48 @@ use azure_identity::DeveloperToolsCredential;
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::Deserialize;
 
+use super::accounts::{AccountStore, SavedAccount};
 use super::cached_credential::CachedTokenCredential;
 use super::error::PimError;
+use super::oauth::{self, OAuthCredential, OAuthOptions, StatusFn, ARM_SCOPES, GRAPH_SCOPES};
 
 const MANAGEMENT_SCOPE: &str = "https://management.azure.com/.default";
 
 #[derive(Debug, Deserialize)]
-struct JwtClaims {
-    oid: Option<String>,
-    tid: Option<String>,
-    unique_name: Option<String>,
-    upn: Option<String>,
+pub struct JwtClaims {
+    pub oid: Option<String>,
+    pub tid: Option<String>,
+    pub unique_name: Option<String>,
+    pub upn: Option<String>,
+    pub preferred_username: Option<String>,
+}
+
+/// Where the Azure Resource Manager identity comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// The TUI signs in itself through the browser.
+    Browser,
+    /// Reuse the `az` / `azd` CLI login.
+    Cli,
+}
+
+pub struct AuthOptions {
+    pub mode: AuthMode,
+    /// Tenant to sign in to; empty means the account's home tenant.
+    pub tenant: String,
+    pub arm_client_id: String,
+    pub graph_client_id: String,
+    /// Saved account (object ID) to use; `None` signs in a new one.
+    pub account: Option<String>,
+    /// Show the account picker instead of reusing the browser's session.
+    pub select_account: bool,
+    pub status: Option<StatusFn>,
+    pub graph_status: Option<StatusFn>,
 }
 
 pub struct AuthInfo {
     pub credential: Arc<dyn TokenCredential>,
+    pub graph_credential: Arc<OAuthCredential>,
     pub principal_id: String,
     pub tenant_id: String,
     pub user_display: String,
@@ -49,45 +76,119 @@ struct SubscriptionListResponse {
     value: Vec<ArmSubscription>,
 }
 
-pub async fn get_auth_info() -> Result<AuthInfo> {
-    let raw: Arc<dyn TokenCredential> =
-        DeveloperToolsCredential::new(None).context("Failed to create Azure credential")?;
-    // Wrap with a token cache so we don't spawn `az`/Python on every HTTP call.
-    let credential: Arc<dyn TokenCredential> = Arc::new(CachedTokenCredential::new(raw));
-
-    // Get a token to extract principal ID and user info from JWT claims
-    let token_response = credential
-        .get_token(&[MANAGEMENT_SCOPE], None)
-        .await
-        .map_err(|e| PimError::Auth(format!("Failed to get token: {e}")))?;
-
-    let token_str = token_response.token.secret();
+pub async fn get_auth_info(opts: AuthOptions) -> Result<AuthInfo> {
+    let (credential, graph_credential, token) = match opts.mode {
+        AuthMode::Browser => browser_credentials(&opts).await?,
+        AuthMode::Cli => {
+            let raw: Arc<dyn TokenCredential> =
+                DeveloperToolsCredential::new(None).context("Failed to create Azure credential")?;
+            // Wrap with a token cache so we don't spawn `az`/Python on every HTTP call.
+            let credential: Arc<dyn TokenCredential> = Arc::new(CachedTokenCredential::new(raw));
+            let token = credential
+                .get_token(&[MANAGEMENT_SCOPE], None)
+                .await
+                .map_err(|e| PimError::Auth(format!("Failed to get token: {e}")))?
+                .token
+                .secret()
+                .to_string();
+            let claims = decode_jwt_claims(&token)?;
+            let tid = claims.tid.unwrap_or_default();
+            // Graph signs in separately in the browser for the same account.
+            let graph = Arc::new(OAuthCredential::new(graph_options(&opts, tid, claims.oid)));
+            (credential, graph, token)
+        }
+    };
 
     // Extract principal ID and display name from JWT
-    let claims = decode_jwt_claims(token_str)?;
+    let claims = decode_jwt_claims(&token)?;
+    let user_display = oauth::display_name(&claims);
     let principal_id = claims
         .oid
         .ok_or_else(|| PimError::Parse("No 'oid' claim in token".to_string()))?;
     let tenant_id = claims
         .tid
         .ok_or_else(|| PimError::Parse("No 'tid' claim in token".to_string()))?;
-    let user_display = claims
-        .upn
-        .or(claims.unique_name)
-        .unwrap_or_else(|| "unknown".to_string());
+
+    // Graph must act as the same account as ARM: pre-fill it in the browser
+    // and reject a token for anyone else.
+    let login_hint = user_display.contains('@').then(|| user_display.clone());
+    graph_credential.expect_account(&principal_id, login_hint);
 
     // Fetch subscriptions via REST (replaces `az account list`)
-    let subscriptions = fetch_subscriptions(token_str)
+    let subscriptions = fetch_subscriptions(&token)
         .await
         .context("Failed to fetch subscriptions")?;
 
+    if opts.mode == AuthMode::Browser {
+        AccountStore::remember(SavedAccount {
+            oid: principal_id.clone(),
+            upn: user_display.clone(),
+            tenant_id: tenant_id.clone(),
+        });
+    }
+
     Ok(AuthInfo {
         credential,
+        graph_credential,
         principal_id,
         tenant_id,
         user_display,
         subscriptions,
     })
+}
+
+fn graph_options(opts: &AuthOptions, authority: String, account: Option<String>) -> OAuthOptions {
+    OAuthOptions {
+        authority,
+        client_id: opts.graph_client_id.clone(),
+        scopes: GRAPH_SCOPES,
+        kind: "graph",
+        account,
+        login_hint: None,
+        expected_oid: None,
+        select_account: false,
+        status: opts.graph_status.clone(),
+    }
+}
+
+/// ARM and Graph credentials for the browser sign-in, plus an ARM token.
+/// When a sign-in is needed, both are signed in in one browser tab.
+async fn browser_credentials(
+    opts: &AuthOptions,
+) -> Result<(Arc<dyn TokenCredential>, Arc<OAuthCredential>, String)> {
+    let authority = if opts.tenant.is_empty() {
+        "organizations".to_string()
+    } else {
+        opts.tenant.clone()
+    };
+    let saved_upn = opts
+        .account
+        .as_deref()
+        .and_then(|oid| AccountStore::load().get(oid).map(|a| a.upn.clone()));
+
+    let arm = Arc::new(OAuthCredential::new(OAuthOptions {
+        authority: authority.clone(),
+        client_id: opts.arm_client_id.clone(),
+        scopes: ARM_SCOPES,
+        kind: "arm",
+        account: opts.account.clone(),
+        login_hint: saved_upn,
+        // Whoever signs in becomes the account; Graph is then tied to it.
+        expected_oid: None,
+        select_account: opts.select_account,
+        status: opts.status.clone(),
+    }));
+    let graph = Arc::new(OAuthCredential::new(graph_options(
+        opts,
+        authority,
+        opts.account.clone(),
+    )));
+
+    let token = match arm.silent_token().await {
+        Some(view) => view.access_token,
+        None => arm.sign_in_with(&graph).await?.access_token,
+    };
+    Ok((arm, graph, token))
 }
 
 async fn fetch_subscriptions(token: &str) -> Result<Vec<SubscriptionInfo>> {
@@ -123,7 +224,7 @@ async fn fetch_subscriptions(token: &str) -> Result<Vec<SubscriptionInfo>> {
         .collect())
 }
 
-fn decode_jwt_claims(token: &str) -> Result<JwtClaims> {
+pub fn decode_jwt_claims(token: &str) -> Result<JwtClaims> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return Err(PimError::Parse("Invalid JWT format".to_string()).into());
